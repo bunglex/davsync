@@ -302,8 +302,10 @@ def pending_contacts(account, owner):
 
 
 def pull_completed(account):
-	row = frappe.db.get_value("CardDAV Account", account, ["sync_token", "last_error"], as_dict=True)
-	return bool(row and row.sync_token and not row.last_error)
+	row = frappe.db.get_value(
+		"CardDAV Account", account, ["sync_token", "last_sync", "last_error"], as_dict=True
+	)
+	return bool(row and (row.sync_token or row.last_sync) and not row.last_error)
 
 
 def run_push_all(account: str) -> None:
