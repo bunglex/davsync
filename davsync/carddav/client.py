@@ -310,7 +310,7 @@ class CardDAVClient:
 		headers = {"Content-Type": "text/vcard; charset=utf-8"}
 		headers.update({"If-Match": etag} if etag else {"If-None-Match": "*"})
 		response = self.request(
-			"PUT", url, headers=headers, data=text.encode(), allow={412}
+			"PUT", url, headers=headers, data=text.encode(), allow={412}, retry=False
 		)
 		if response.status_code == 412:
 			raise PreconditionFailed(
@@ -374,13 +374,13 @@ class CardDAVClient:
 	def absolute(self, href):
 		return urljoin(self.collection_url() or self.server_url, href)
 
-	def request(self, method, href, allow=(), **kwargs):
+	def request(self, method, href, allow=(), retry=True, **kwargs):
 		url = self.on_server(self.absolute(href))
 		path = urlparse(url).path
 		for attempt in range(1, MAX_ATTEMPTS + 1):
 			response, error = self.send(method, url, path, **kwargs)
 			status = response.status_code if response is not None else None
-			if not self.should_retry(method, status) or attempt == MAX_ATTEMPTS:
+			if not retry or not self.should_retry(method, status) or attempt == MAX_ATTEMPTS:
 				break
 			sleep(retry_delay(response, attempt))
 		if error:

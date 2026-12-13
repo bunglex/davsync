@@ -176,3 +176,27 @@ class TestCardDAVPut(TestCase):
 
 		with self.assertRaises(CardDAVError):
 			client.reconcile_card(HREF)
+
+	def test_put_card_disables_automatic_retry(self):
+		client = self.client()
+		client.put_card(HREF, "test", None)
+		self.assertFalse(
+			client.request.call_args.kwargs["retry"]
+		)
+
+	def test_request_without_retry_stops_after_503(self):
+		from davsync.carddav.client import CardDAVError
+
+		client = CardDAVClient.__new__(CardDAVClient)
+		client.server_url = "https://cloud.example.test"
+		client.address_book_url = BOOK
+		client.send = Mock(
+			return_value=(Mock(status_code=503), None)
+		)
+
+		with self.assertRaises(CardDAVError):
+			client.request(
+				"PUT", BOOK + "test.vcf", retry=False
+			)
+
+		client.send.assert_called_once()
