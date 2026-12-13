@@ -1,0 +1,85 @@
+{
+ "docstatus": 0,
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "module": "DAV Sync",
+ "custom": 0,
+ "name": "CardDAV Write Intent",
+ "autoname": "hash",
+ "description": "Persistent recovery record for CardDAV contact creation attempts.",
+ "field_order": [
+  "account",
+  "contact_name",
+  "provisional_uid",
+  "requested_href",
+  "returned_href",
+  "status",
+  "last_error"
+ ],
+ "fields": [
+  {
+   "fieldname": "account",
+   "fieldtype": "Link",
+   "label": "CardDAV Account",
+   "options": "CardDAV Account",
+   "reqd": 1,
+   "in_list_view": 1,
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "contact_name",
+   "fieldtype": "Data",
+   "label": "Contact Identifier",
+   "reqd": 1,
+   "unique": 1,
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "provisional_uid",
+   "fieldtype": "Data",
+   "label": "Provisional UID",
+   "reqd": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "requested_href",
+   "fieldtype": "Small Text",
+   "label": "Requested Resource URL",
+   "reqd": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "returned_href",
+   "fieldtype": "Small Text",
+   "label": "Returned Resource URL",
+   "read_only": 1
+  },
+  {
+   "fieldname": "status",
+   "fieldtype": "Select",
+   "label": "Status",
+   "options": "Pending\nUncertain\nReconciled",
+   "default": "Pending",
+   "reqd": 1,
+   "in_list_view": 1,
+   "in_standard_filter": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "last_error",
+   "fieldtype": "Small Text",
+   "label": "Last Error",
+   "read_only": 1
+  }
+ ],
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "report": 1
+  }
+ ],
+ "modified": "2026-12-13 18:45:00.000000"
+}
