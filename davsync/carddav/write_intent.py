@@ -85,3 +85,15 @@ def mark_uncertain(name, error):
 			WHERE name = %s AND status = 'Pending'""",
 			(type(error).__name__, name),
 		)
+
+
+def complete(name):
+	"""Complete the reservation in the contact's transaction."""
+	frappe.db.sql(
+		"""UPDATE `tabCardDAV Write Intent`
+		SET status = 'Reconciled',
+		    last_error = NULL, modified = NOW()
+		WHERE name = %s
+		AND status IN ('Pending', 'Uncertain')""",
+		(name,),
+	)

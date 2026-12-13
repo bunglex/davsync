@@ -96,3 +96,18 @@ class TestWriteIntent(TestCase):
 
 		db.commit.assert_called_once()
 		db.close.assert_called_once()
+
+	def test_completion_uses_contact_transaction(self):
+		db = Mock()
+
+		with (
+			patch.object(
+				write_intent, "frappe", Mock(db=db)
+			),
+			patch.object(write_intent, "get_db") as get_db,
+		):
+			write_intent.complete("intent")
+
+		db.sql.assert_called_once()
+		db.commit.assert_not_called()
+		get_db.assert_not_called()
