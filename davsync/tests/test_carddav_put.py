@@ -114,3 +114,65 @@ class TestCardDAVPut(TestCase):
 		with self.assertRaises(CardDAVError):
 			client.read_card(HREF)
 		client.request.assert_called_once()
+
+	def test_reconcile_unchanged_location(self):
+		client = self.client()
+		text = "BEGIN:VCARD\nUID:actual-uid\nEND:VCARD\n"
+		client.read_card = Mock(return_value=(text, '"e1"'))
+		client.list_all = Mock(
+			return_value=([(HREF, '"e1"')], [], "", True)
+		)
+		client.multiget = Mock()
+
+		self.assertEqual(
+			client.reconcile_card(HREF),
+			(HREF, '"e1"', text),
+		)
+		client.multiget.assert_not_called()
+
+	def test_reconcile_server_assigned_location(self):
+		client = self.client()
+		text = "BEGIN:VCARD\nUID:AbCd123\nEND:VCARD\n"
+		canonical = "/contacts/AbCd123.vcf"
+
+		client.read_card = Mock(return_value=(text, '"e1"'))
+		client.list_all = Mock(
+			return_value=([(canonical, '"e1"')], [], "", True)
+		)
+		client.multiget = Mock(
+			return_value=[(canonical, '"e1"', text)]
+		)
+
+		self.assertEqual(
+			client.reconcile_card("/contacts/test.EML"),
+			(canonical, '"e1"', text),
+		)
+
+	def test_reconcile_rejects_different_uid(self):
+		from davsync.carddav.client import CardDAVError
+
+		client = self.client()
+		text = "BEGIN:VCARD\nUID:AbCd123\nEND:VCARD\n"
+		other = "BEGIN:VCARD\nUID:abcd123\nEND:VCARD\n"
+
+		client.read_card = Mock(return_value=(text, '"e1"'))
+		client.list_all = Mock(
+			return_value=([("/contacts/other.vcf", '"e1"')], [], "", True)
+		)
+		client.multiget = Mock(
+			return_value=[("/contacts/other.vcf", '"e1"', other)]
+		)
+
+		with self.assertRaises(CardDAVError):
+			client.reconcile_card(HREF)
+
+	def test_reconcile_requires_uid(self):
+		from davsync.carddav.client import CardDAVError
+
+		client = self.client()
+		client.read_card = Mock(
+			return_value=("BEGIN:VCARD\nEND:VCARD\n", '"e1"')
+		)
+
+		with self.assertRaises(CardDAVError):
+			client.reconcile_card(HREF)

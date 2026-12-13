@@ -249,6 +249,46 @@ class CardDAVClient:
 	def put(self, href: str, text: str, etag: str | None) -> str:
 		return self.put_object(href, text, etag, "text/vcard; charset=utf-8")
 
+	def reconcile_card(self, href):
+		"""Resolve a written contact to its listed resource."""
+		from davsync.carddav import vcard
+
+		text, etag = self.read_card(href)
+		card = vcard.parse(text)
+		if not card.uid:
+			raise CardDAVError("Written contact has no UID")
+
+		listed, _, _, _ = self.list_all()
+		target = self.member(href)
+		exact = [
+			(h, e) for h, e in listed
+			if self.member(h) == target
+		]
+
+		if len(exact) == 1 and exact[0][1] == etag:
+			return exact[0][0], etag, text
+
+		candidates = [
+			h for h, e in listed if e == etag
+		]
+
+		matches = []
+		for remote_href, remote_etag, remote_text in self.multiget(candidates):
+			if (
+				remote_etag == etag
+				and vcard.parse(remote_text).uid == card.uid
+			):
+				matches.append(
+					(remote_href, remote_etag, remote_text)
+				)
+
+		if len(matches) != 1:
+			raise CardDAVError(
+				"Written contact could not be uniquely reconciled"
+			)
+
+		return matches[0]
+
 	def read_card(self, href):
 		"""Retrieve a written vCard and its current ETag."""
 		self.require_book()
