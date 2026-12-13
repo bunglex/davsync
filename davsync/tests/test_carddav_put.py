@@ -81,3 +81,36 @@ class TestCardDAVPut(TestCase):
 		})
 		with self.assertRaises(UnsafeURL):
 			client.put_card(HREF, "test", None)
+
+	def test_read_card_returns_data_and_etag(self):
+		client = self.client(status=200)
+		client.request.return_value.content = b"BEGIN:VCARD\nEND:VCARD\n"
+		client.request.return_value.headers = {"ETag": '"actual"'}
+		text, etag = client.read_card(HREF)
+		self.assertEqual(text, "BEGIN:VCARD\nEND:VCARD\n")
+		self.assertEqual(etag, '"actual"')
+		self.assertEqual(
+			client.request.call_args.args,
+			("GET", BOOK + "test.vcf"),
+		)
+
+	def test_read_card_rejects_external_url(self):
+		client = self.client()
+		with self.assertRaises(UnsafeURL):
+			client.read_card("https://evil.example.test/test.vcf")
+		client.request.assert_not_called()
+
+	def test_read_card_rejects_other_address_book(self):
+		client = self.client()
+		with self.assertRaises(UnsafeURL):
+			client.read_card("/other-book/test.vcf")
+		client.request.assert_not_called()
+
+	def test_read_card_requires_etag(self):
+		from davsync.carddav.client import CardDAVError
+
+		client = self.client(status=200)
+		client.request.return_value.content = b"BEGIN:VCARD\nEND:VCARD\n"
+		with self.assertRaises(CardDAVError):
+			client.read_card(HREF)
+		client.request.assert_called_once()

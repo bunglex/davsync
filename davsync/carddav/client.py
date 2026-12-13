@@ -249,6 +249,20 @@ class CardDAVClient:
 	def put(self, href: str, text: str, etag: str | None) -> str:
 		return self.put_object(href, text, etag, "text/vcard; charset=utf-8")
 
+	def read_card(self, href):
+		"""Retrieve a written vCard and its current ETag."""
+		self.require_book()
+		url = self.member(href)
+		response = self.request(
+			"GET",
+			url,
+			headers={"Accept": "text/vcard"},
+		)
+		etag = response.headers.get("ETag")
+		if not etag:
+			raise CardDAVError("Written contact has no ETag")
+		return response.content.decode("utf-8-sig"), etag
+
 	def put_card(self, href, text, etag):
 		"""Write a vCard and retain the server's resource location."""
 		self.require_book()
