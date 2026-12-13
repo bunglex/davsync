@@ -403,33 +403,46 @@ def write_card(client, account, doc, book_url):
 			"Existing contact requires reconciliation before writing"
 		)
 
-	status = "updated"
-	try:
-		etag = client.put(href, text, doc.carddav_etag if doc.carddav_href else None)
-	except PreconditionFailed:
-		fetched = client.multiget([href])
-		if not fetched:
-			raise
-		_href, remote_etag, remote_text = fetched[0]
-		remote = vcard.parse(remote_text)
-		take_remote_only(doc, remote)
-		doc.carddav_raw = remote.raw
-		card = card_from_contact(doc)
-		card.uid = card.uid or remote.uid
-		text = vcard.render(card, remote.raw)
-		etag = client.put(href, text, remote_etag)
+	# Verify identity and version before modifying the server.
+	if not doc.carddav_uid:
+		raise CardDAVError("Existing contact has no verified UID")
+
+	current_text, current_etag = client.read_card(href)
+	current = vcard.parse(current_text)
+
+	if current.uid != doc.carddav_uid:
+		raise CardDAVError("Remote contact UID mismatch")
+
+	if current_etag != doc.carddav_etag:
+		raise PreconditionFailed("Remote contact changed since last sync")
+
+	# Update only the known remote version.
+	location, _etag = client.put_card(
+		href, text, doc.carddav_etag
+	)
+
+	remote_href, remote_etag, remote_text = (
+		client.reconcile_card(location)
+	)
+	remote = vcard.parse(remote_text)
+
+	if remote.uid != doc.carddav_uid:
+		raise CardDAVError(
+			"Remote contact UID changed during update"
+		)
+
 	store(
 		doc,
 		{
 			"carddav_account": account,
-			"carddav_uid": card.uid,
-			"carddav_href": href,
-			"carddav_etag": etag,
-			"carddav_raw": vcard.parse(text).raw,
+			"carddav_uid": remote.uid,
+			"carddav_href": remote_href,
+			"carddav_etag": remote_etag,
+			"carddav_raw": remote.raw,
 			"carddav_synced_at": now_datetime(),
 		},
 	)
-	return status
+	return "updated"
 
 
 def same_card(text, raw):
