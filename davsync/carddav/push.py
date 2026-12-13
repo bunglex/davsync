@@ -8,9 +8,9 @@ import frappe
 from frappe.utils import add_to_date, cstr, now_datetime, validate_email_address
 from frappe.utils.background_jobs import is_job_enqueued
 
-from davsync.carddav import pull, vcard
+from davsync.carddav import pull, vcard, write_intent
 from davsync.carddav.adapter import get_adapter
-from davsync.carddav.client import CardDAVClient, PreconditionFailed
+from davsync.carddav.client import CardDAVClient, CardDAVError, PreconditionFailed
 from davsync.settings import default_country
 
 MAX_PUSH_PASSES = 3
@@ -349,6 +349,41 @@ def run_push_all(account: str) -> None:
 	)
 
 
+
+def create_card(client, account, doc, href, card, text):
+	"""Create once, then reconcile the server-assigned identity."""
+	intent = write_intent.reserve(
+		account, doc.name, card.uid, href
+	)
+
+	try:
+		location, _etag = client.put_card(href, text, None)
+		write_intent.record_location(intent, location)
+
+		remote_href, remote_etag, remote_text = (
+			client.reconcile_card(location)
+		)
+		remote = vcard.parse(remote_text)
+
+	except Exception as exc:
+		write_intent.mark_uncertain(intent, exc)
+		raise
+
+	store(
+		doc,
+		{
+			"carddav_account": account,
+			"carddav_uid": remote.uid,
+			"carddav_href": remote_href,
+			"carddav_etag": remote_etag,
+			"carddav_raw": remote.raw,
+			"carddav_synced_at": now_datetime(),
+		},
+	)
+	write_intent.complete(intent)
+	return "created"
+
+
 def write_card(client, account, doc, book_url):
 	card = card_from_contact(doc)
 	href = doc.carddav_href
@@ -360,7 +395,15 @@ def write_card(client, account, doc, book_url):
 	if doc.carddav_href and doc.carddav_etag and same_card(text, doc.carddav_raw):
 		store(doc, {"carddav_synced_at": now_datetime()})
 		return "unchanged"
-	status = "updated" if doc.carddav_href and doc.carddav_etag else "created"
+	if not doc.carddav_href:
+		return create_card(client, account, doc, href, card, text)
+
+	if not doc.carddav_etag:
+		raise CardDAVError(
+			"Existing contact requires reconciliation before writing"
+		)
+
+	status = "updated"
 	try:
 		etag = client.put(href, text, doc.carddav_etag if doc.carddav_href else None)
 	except PreconditionFailed:
