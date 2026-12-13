@@ -30,6 +30,17 @@ class CardDAVAccount(Document):
 		fields = ("server_url", "username", "address_book_url")
 		if not any(self.has_value_changed(f) for f in fields):
 			return
+		from davsync.carddav.write_intent import (
+		        acquire_account_lock_for_transaction,
+		        has_unresolved,
+		)
+
+		acquire_account_lock_for_transaction(self.name)
+		if has_unresolved(self.name):
+			frappe.throw(
+				_("Resolve pending CardDAV creations before changing "
+				  "the address book connection.")
+			)
 		if frappe.db.exists("Contact", {"carddav_account": self.name}):
 			frappe.throw(
 				_("This account has linked contacts. Create a separate account "

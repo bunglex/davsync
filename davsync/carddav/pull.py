@@ -146,6 +146,13 @@ def pull_all() -> None:
 
 
 def run_pull(account, initial=False):
+	from davsync.carddav.write_intent import account_operation
+
+	with account_operation(account):
+		return _run_pull(account, initial)
+
+
+def _run_pull(account, initial=False):
 	frappe.db.savepoint(RUN_SAVEPOINT)
 	try:
 		counts = pull(account, initial)

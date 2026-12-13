@@ -97,3 +97,85 @@ def complete(name):
 		AND status IN ('Pending', 'Uncertain')""",
 		(name,),
 	)
+
+
+def has_unresolved(account):
+	"""Check for unfinished remote creations using a fresh transaction."""
+	with independent_database() as db:
+		rows = db.sql(
+			"""SELECT name FROM `tabCardDAV Write Intent`
+			WHERE account = %s
+			AND status IN ('Pending', 'Uncertain')
+			LIMIT 1""",
+			(account,),
+		)
+	return bool(rows)
+
+
+@contextmanager
+def account_lock(account, timeout=30):
+	"""Serialise CardDAV operations for a single account."""
+	key = hashlib.sha256(
+		f"{frappe.local.site}:{account}".encode()
+	).hexdigest()
+
+	acquired = frappe.db.sql(
+		"SELECT GET_LOCK(%s, %s)",
+		(key, timeout),
+	)[0][0]
+
+	if acquired != 1:
+		raise CardDAVError(
+			"Another CardDAV operation is in progress"
+		)
+
+	try:
+		yield
+	finally:
+		frappe.db.sql(
+			"SELECT RELEASE_LOCK(%s)",
+			(key,),
+		)
+
+
+def acquire_account_lock_for_transaction(account, timeout=30):
+        """Hold the account lock until the current transaction settles."""
+        key = hashlib.sha256(
+                f"{frappe.local.site}:{account}".encode()
+        ).hexdigest()
+
+        acquired = frappe.db.sql(
+                "SELECT GET_LOCK(%s, %s)",
+                (key, timeout),
+        )[0][0]
+
+        if acquired != 1:
+                raise CardDAVError(
+                        "Another CardDAV operation is in progress"
+                )
+
+        def release():
+                frappe.db.sql(
+                        "SELECT RELEASE_LOCK(%s)",
+                        (key,),
+                )
+
+        frappe.db.after_commit.add(release)
+        frappe.db.after_rollback.add(release)
+
+
+@contextmanager
+def account_operation(account):
+	"""Protect a complete CardDAV account transaction."""
+	with account_lock(account):
+		try:
+			if has_unresolved(account):
+				raise CardDAVError(
+					"Account has an unresolved contact creation. "
+					"Reconcile it before continuing synchronisation."
+				)
+			yield
+			frappe.db.commit()
+		except Exception:
+			frappe.db.rollback()
+			raise

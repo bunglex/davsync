@@ -101,24 +101,46 @@ def log_failure(contact, exc):
 	)
 
 
-def run_push(contact) -> None:
-	frappe.set_user("Administrator")
-	for _attempt in range(MAX_PUSH_PASSES):
-		frappe.cache.delete_value(dirty_key(contact))
-		try:
-			account = account_for(contact)
-			if account:
-				push_contact(account, contact)
-		except Exception as exc:
-			frappe.db.rollback()
-			log_failure(contact, exc)
-			return
+def stop_batch_if_unresolved(account, exc):
+	if write_intent.has_unresolved(account):
 		frappe.db.commit()
-		if not frappe.cache.get_value(dirty_key(contact)):
-			return
+		raise CardDAVError(
+			"CardDAV batch stopped because a contact creation "
+			"is unresolved. Reconcile it before continuing."
+		) from exc
+
+
+def run_push(contact) -> None:
+        frappe.set_user("Administrator")
+        for _attempt in range(MAX_PUSH_PASSES):
+                frappe.cache.delete_value(dirty_key(contact))
+                try:
+                        account = account_for(contact)
+                        if account:
+                                with write_intent.account_operation(account):
+                                        if account_for(contact) != account:
+                                                raise CardDAVError(
+                                                        "Contact account changed during push"
+                                                )
+                                        push_contact(account, contact)
+                        else:
+                                frappe.db.commit()
+                except Exception as exc:
+                        frappe.db.rollback()
+                        log_failure(contact, exc)
+                        return
+
+                if not frappe.cache.get_value(dirty_key(contact)):
+                        return
+
 
 
 def run_delete(contact, account, href, etag) -> None:
+	with write_intent.account_operation(account):
+		return _run_delete(contact, account, href, etag)
+
+
+def _run_delete(contact, account, href, etag) -> None:
 	if not frappe.db.get_value("CardDAV Account", account, "enabled") or not frappe.db.get_value(
 		"CardDAV Account", account, "push_enabled"
 	):
@@ -261,6 +283,11 @@ def keep_changed_card(doc, client):
 
 
 def push_pending(account: str) -> None:
+	with write_intent.account_operation(account):
+		return _push_pending(account)
+
+
+def _push_pending(account: str) -> None:
 	settings = can_push(account)
 	if not settings:
 		return
@@ -271,6 +298,7 @@ def push_pending(account: str) -> None:
 		except Exception as exc:
 			frappe.db.rollback()
 			log_failure(contact, exc)
+			stop_batch_if_unresolved(account, exc)
 		frappe.db.commit()
 
 
@@ -309,6 +337,11 @@ def pull_completed(account):
 
 
 def run_push_all(account: str) -> None:
+	with write_intent.account_operation(account):
+		return _run_push_all(account)
+
+
+def _run_push_all(account: str) -> None:
 	settings = can_push(account)
 	if not settings:
 		frappe.db.set_value(
@@ -335,6 +368,7 @@ def run_push_all(account: str) -> None:
 		except Exception as exc:
 			frappe.db.rollback()
 			log_failure(contact, exc)
+			stop_batch_if_unresolved(account, exc)
 			status = "failed"
 		if status in counts:
 			counts[status] += 1
