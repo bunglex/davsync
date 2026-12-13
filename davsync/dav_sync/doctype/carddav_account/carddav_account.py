@@ -18,12 +18,27 @@ class CardDAVAccount(Document):
 			self.calendar_organizer_email = frappe.db.get_value("User", self.owner_user, "email")
 		if self.is_new():
 			return
+		self.validate_contact_connection()
 		url_changed = self.has_value_changed("calendar_url")
 		if url_changed or any(self.has_value_changed(f) for f in ("calendar_since", "calendar_import_all")):
 			self.calendar_sync_token = None
 			self.calendar_fresh = 1
 		if url_changed:
 			self.calendar_url_changed = 1
+
+	def validate_contact_connection(self):
+		fields = ("server_url", "username", "address_book_url")
+		if not any(self.has_value_changed(f) for f in fields):
+			return
+		if frappe.db.exists("Contact", {"carddav_account": self.name}):
+			frappe.throw(
+				_("This account has linked contacts. Create a separate account "
+				  "to connect to a different address book.")
+			)
+		self.sync_token = None
+		self.last_sync = None
+		self.last_error = None
+		self.last_result = None
 
 	def validate_urls(self):
 		server = urlparse(self.server_url or "")

@@ -11,7 +11,10 @@ def discover(account: str) -> str:
 		url = CardDAVClient(account).discover_address_book()
 	except CardDAVError as exc:
 		frappe.throw(_("Address book could not be found: {0}").format(exc))
-	frappe.db.set_value("CardDAV Account", account, "address_book_url", url)
+	doc = frappe.get_doc("CardDAV Account", account)
+	if doc.address_book_url != url:
+		doc.address_book_url = url
+		doc.save()
 	return _("Address book found: {0}").format(url)
 
 
