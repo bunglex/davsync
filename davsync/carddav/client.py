@@ -249,6 +249,28 @@ class CardDAVClient:
 	def put(self, href: str, text: str, etag: str | None) -> str:
 		return self.put_object(href, text, etag, "text/vcard; charset=utf-8")
 
+	def put_card(self, href, text, etag):
+		"""Write a vCard and retain the server's resource location."""
+		self.require_book()
+		url = self.member(href)
+		headers = {"Content-Type": "text/vcard; charset=utf-8"}
+		headers.update({"If-Match": etag} if etag else {"If-None-Match": "*"})
+		response = self.request(
+			"PUT", url, headers=headers, data=text.encode(), allow={412}
+		)
+		if response.status_code == 412:
+			raise PreconditionFailed(
+				f"PUT {urlparse(url).path} precondition failed"
+			)
+
+		location = response.headers.get("Location")
+		if location:
+			location = self.member(urljoin(url, location))
+		else:
+			location = url
+
+		return location, response.headers.get("ETag") or ""
+
 	def put_object(self, href: str, text: str, etag: str | None, content_type: str) -> str:
 		self.require_book()
 		url = self.member(href)
