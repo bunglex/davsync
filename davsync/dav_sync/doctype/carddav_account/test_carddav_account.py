@@ -33,10 +33,10 @@ class TestCardDAVAccount(IntegrationTestCase):
 
 	def test_discover_stores_address_book_url(self):
 		account = make_carddav_account()
-		with patch.object(CardDAVClient, "discover_address_book", return_value="https://x.test/book/"):
+		with patch.object(CardDAVClient, "discover_address_book", return_value="https://cloud.example.test/book/"):
 			discover(account.name)
 		self.assertEqual(
-			frappe.db.get_value("CardDAV Account", account.name, "address_book_url"), "https://x.test/book/"
+			frappe.db.get_value("CardDAV Account", account.name, "address_book_url"), "https://cloud.example.test/book/"
 		)
 
 	def test_discover_requires_system_manager(self):

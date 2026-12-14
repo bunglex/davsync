@@ -448,11 +448,16 @@ def write_card(client, account, doc, book_url):
 		raise CardDAVError("Remote contact UID mismatch")
 
 	if current_etag != doc.carddav_etag:
-		raise PreconditionFailed("Remote contact changed since last sync")
+		# Merge remote-only properties using the verified resource.
+		take_remote_only(doc, current)
+		doc.carddav_raw = current.raw
+		card = card_from_contact(doc)
+		card.uid = current.uid
+		text = vcard.render(card, current.raw)
 
 	# Update only the known remote version.
 	location, _etag = client.put_card(
-		href, text, doc.carddav_etag
+		href, text, current_etag
 	)
 
 	remote_href, remote_etag, remote_text = (

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import frappe
@@ -49,6 +50,32 @@ class FakeServer:
 		FakeServer.cards[href] = (self.new_etag(), text)
 		return FakeServer.cards[href][0]
 
+	def put_card(self, href, text, etag):
+		return href, self.put(href, text, etag)
+
+	def read_card(self, href):
+		try:
+			etag, text = FakeServer.cards[href]
+		except KeyError as exc:
+			raise CardDAVError("Resource not found") from exc
+		return text, etag
+
+	def list_all(self):
+		changed = [
+			(href, etag)
+			for href, (etag, text) in FakeServer.cards.items()
+		]
+		return changed, [], "token-next", True
+
+	def reconcile_card(self, href):
+		text, etag = self.read_card(href)
+		if not vcard.parse(text).uid:
+			raise CardDAVError("Written contact has no UID")
+		listed, _, _, _ = self.list_all()
+		if listed.count((href, etag)) != 1:
+			raise CardDAVError("Resource could not be reconciled")
+		return href, etag, text
+
 	def delete(self, href, etag):
 		FakeServer.calls.append(("delete", href, etag))
 		FakeServer.cards.pop(href, None)
@@ -82,6 +109,10 @@ class ContactSyncCase(IntegrationTestCase):
 			address_book_url=BOOK, owner_user=self.owner, enabled=1, push_enabled=1
 		).name
 		guard_commit(self)
+		# Keep simulated remote writes within the test transaction.
+		patcher = patch.object(push.write_intent, "independent_database", side_effect=lambda: nullcontext(frappe.db))
+		patcher.start()
+		self.addCleanup(patcher.stop)
 		only_accounts(self, self.account)
 		settle_contacts()
 		FakeServer.cards, FakeServer.calls, FakeServer.deleted, FakeServer.full = {}, [], [], False
@@ -177,7 +208,7 @@ class TestPull(ContactSyncCase):
 		self.assertEqual([p.phone for p in self.contact_at(href).phone_nos], ["+436641234567"])
 
 	def test_failed_pull_keeps_token_and_records_error(self):
-		with patch.object(pull, "pull", side_effect=CardDAVError("401 for app-pw-1234")):
+		with patch.object(frappe.db, "commit"), patch.object(pull, "pull", side_effect=CardDAVError("401 for app-pw-1234")):
 			self.assertFalse(pull.run_pull(self.account))
 		error = frappe.db.get_value("CardDAV Account", self.account, "last_error")
 		self.assertIn("***", error)

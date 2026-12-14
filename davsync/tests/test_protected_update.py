@@ -73,12 +73,16 @@ class TestProtectedUpdate(TestCase):
         )
         self.create_card.assert_not_called()
 
-    def test_stale_etag_blocks_write(self):
+    def test_stale_etag_merges_using_verified_version(self):
         self.client.read_card.return_value = REMOTE, '"changed"'
-        with self.assertRaises(PreconditionFailed):
-            self.update()
-        self.client.put_card.assert_not_called()
-        self.store.assert_not_called()
+        with patch.object(push, "take_remote_only") as merge:
+            self.assertEqual(self.update(), "updated")
+        merge.assert_called_once()
+        self.client.put_card.assert_called_once()
+        self.assertEqual(
+            self.client.put_card.call_args.args[2], '"changed"'
+        )
+        self.store.assert_called_once()
 
     def test_wrong_uid_blocks_write(self):
         self.client.read_card.return_value = (
