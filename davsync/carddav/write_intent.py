@@ -165,17 +165,67 @@ def acquire_account_lock_for_transaction(account, timeout=30):
 
 
 @contextmanager
+def account_transaction_isolation():
+	"""Use fresh committed reads within an owned account transaction."""
+	db = frappe.db
+
+	original = db.sql("SELECT @@SESSION.tx_isolation")[0][0]
+	original = original.upper().replace("-", " ")
+
+	allowed = {
+		"READ UNCOMMITTED",
+		"READ COMMITTED",
+		"REPEATABLE READ",
+		"SERIALIZABLE",
+	}
+
+	if original not in allowed:
+		raise CardDAVError("Unsupported transaction isolation")
+
+	if (
+		db.transaction_writes
+		or len(db.before_commit)
+		or len(db.after_commit)
+		or len(db.before_rollback)
+		or len(db.after_rollback)
+		or db._disable_transaction_control
+		or db.in_read_only_transaction
+		or frappe.flags.read_only
+	):
+		raise CardDAVError(
+			"CardDAV operation requires a clean transaction"
+		)
+
+	if original == "READ COMMITTED":
+		yield
+		return
+
+	try:
+		db.sql(
+			"SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED"
+		)
+		db.rollback()
+		yield
+	finally:
+		db.sql(
+			f"SET SESSION TRANSACTION ISOLATION LEVEL {original}"
+		)
+		db.rollback()
+
+
+@contextmanager
 def account_operation(account):
 	"""Protect a complete CardDAV account transaction."""
-	with account_lock(account):
-		try:
-			if has_unresolved(account):
-				raise CardDAVError(
-					"Account has an unresolved contact creation. "
-					"Reconcile it before continuing synchronisation."
-				)
-			yield
-			frappe.db.commit()
-		except Exception:
-			frappe.db.rollback()
-			raise
+	with account_transaction_isolation():
+		with account_lock(account):
+			try:
+				if has_unresolved(account):
+					raise CardDAVError(
+						"Account has an unresolved contact creation. "
+						"Reconcile it before continuing synchronisation."
+					)
+				yield
+				frappe.db.commit()
+			except Exception:
+				frappe.db.rollback()
+				raise

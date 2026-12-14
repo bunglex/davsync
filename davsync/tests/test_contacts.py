@@ -113,6 +113,15 @@ class ContactSyncCase(IntegrationTestCase):
 		patcher = patch.object(push.write_intent, "independent_database", side_effect=lambda: nullcontext(frappe.db))
 		patcher.start()
 		self.addCleanup(patcher.stop)
+		# These tests retain the integration runner's transaction.
+		# Real isolation is verified separately against MariaDB.
+		patcher = patch.object(
+			push.write_intent,
+			"account_transaction_isolation",
+			side_effect=nullcontext,
+		)
+		patcher.start()
+		self.addCleanup(patcher.stop)
 		only_accounts(self, self.account)
 		settle_contacts()
 		FakeServer.cards, FakeServer.calls, FakeServer.deleted, FakeServer.full = {}, [], [], False

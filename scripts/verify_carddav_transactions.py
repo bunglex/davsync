@@ -1,0 +1,125 @@
+"""Live MariaDB regression test; no remote DAV requests."""
+
+import os
+import uuid
+
+import frappe
+
+from davsync.carddav import write_intent
+from davsync.carddav.client import CardDAVError
+
+
+SITE = "davsync-test.local"
+ACCOUNT = "DAVSync End-to-End Test"
+
+
+def isolation():
+    return frappe.db.sql(
+        "SELECT @@SESSION.tx_isolation"
+    )[0][0]
+
+
+def verify():
+    db = frappe.db
+    original = isolation()
+
+    assert not write_intent.has_unresolved(ACCOUNT)
+
+    for fail in (False, True):
+        db.rollback()
+
+        contact = "DAVSync TX TEST " + uuid.uuid4().hex[:8]
+        name = write_intent.intent_name(contact)
+
+        try:
+            try:
+                with write_intent.account_operation(ACCOUNT):
+                    assert isolation() == "READ-COMMITTED"
+
+                    db.commit()
+                    assert isolation() == "READ-COMMITTED"
+
+                    db.rollback()
+                    assert isolation() == "READ-COMMITTED"
+
+                    write_intent.reserve(
+                        ACCOUNT, contact,
+                        str(uuid.uuid4()), "/test.vcf"
+                    )
+
+                    write_intent.record_location(
+                        name, "/test.EML"
+                    )
+
+                    write_intent.complete(name)
+
+                    assert db.get_value(
+                        "CardDAV Write Intent", name, "status"
+                    ) == "Reconciled"
+
+                    if fail:
+                        raise RuntimeError("Intentional rollback")
+
+            except RuntimeError as exc:
+                if not fail or str(exc) != "Intentional rollback":
+                    raise
+
+            assert isolation() == original
+
+            with write_intent.independent_database() as conn:
+                status = conn.sql("""
+                    SELECT status FROM `tabCardDAV Write Intent`
+                    WHERE name = %s
+                """, (name,))[0][0]
+
+            assert status == ("Pending" if fail else "Reconciled")
+            print("PASS:", "rollback" if fail else "commit")
+
+        finally:
+            db.rollback()
+            with write_intent.independent_database() as conn:
+                conn.sql("""
+                    DELETE FROM `tabCardDAV Write Intent`
+                    WHERE name = %s AND contact_name = %s
+                """, (name, contact))
+
+    db.after_commit.add(lambda: None)
+
+    try:
+        with write_intent.account_operation(ACCOUNT):
+            raise AssertionError("Unsafe transaction accepted")
+    except CardDAVError as exc:
+        assert "clean transaction" in str(exc)
+        assert len(db.after_commit) == 1
+        print("PASS: callback guard")
+
+    db.rollback()
+
+    with db.read_only():
+        try:
+            with write_intent.account_operation(ACCOUNT):
+                raise AssertionError("Read-only transaction accepted")
+        except CardDAVError as exc:
+            assert "clean transaction" in str(exc)
+            print("PASS: read-only guard")
+
+    assert isolation() == original
+    assert not write_intent.has_unresolved(ACCOUNT)
+
+    print("ALL LIVE TRANSACTION REGRESSION TESTS PASSED")
+
+
+if __name__ == "__main__":
+    os.chdir(os.path.expanduser("~/frappe-bench/sites"))
+    frappe.init(site=SITE)
+    frappe.connect()
+
+    try:
+        assert frappe.local.site == SITE
+        assert not frappe.db.get_value(
+            "CardDAV Account", ACCOUNT, "enabled"
+        )
+        verify()
+    finally:
+        frappe.db.rollback()
+        frappe.destroy()
