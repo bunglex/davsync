@@ -12,7 +12,6 @@ from frappe.utils.background_jobs import is_job_enqueued
 from davsync.carddav import policy, pull, vcard, write_intent
 from davsync.carddav.adapter import get_adapter
 from davsync.carddav.client import CardDAVClient, CardDAVError, PreconditionFailed
-from davsync.settings import default_country
 
 MAX_PUSH_PASSES = 3
 MAX_PENDING_PUSHES = 100
@@ -477,6 +476,10 @@ def write_card(client, account, doc, book_url):
 	if current_etag != doc.carddav_etag:
 		if policy.enabled(account):
 			# A push can beat the scheduled pull. Never merge an unseen remote revision.
+			if country_omission_only(doc.carddav_raw, current.raw):
+				# Let pull accept the new ETag before retrying the local edit.
+				store(doc, {"carddav_synced_at": None})
+				return "deferred"
 			policy.queue(
 				account,
 				href,
@@ -522,6 +525,34 @@ def write_card(client, account, doc, book_url):
 		},
 	)
 	return "updated"
+
+
+def country_omission_only(base, current):
+	"""Require every other property (including unknown fields and ADR metadata) to match."""
+	if not base:
+		return False
+	before, after = without_rev(vcard.unfold(base)), without_rev(current)
+	if len(before) != len(after):
+		return False
+	omitted = False
+	for old, new in zip(before, after, strict=True):
+		if old == new:
+			continue
+		left, right = vcard.parse_line(old), vcard.parse_line(new)
+		if left.name != "ADR" or left.head != right.head:
+			return False
+		a, b = vcard.split_unescaped(left.value, ";"), vcard.split_unescaped(right.value, ";")
+		if len(a) not in (6, 7) or len(b) not in (6, 7) or a[:6] != b[:6]:
+			return False
+		first = vcard.unescape(a[6]).strip() if len(a) == 7 else ""
+		second = vcard.unescape(b[6]).strip() if len(b) == 7 else ""
+		if first and second:
+			return False
+		default = pull.country_for("")
+		if not default or pull.country_for(first or second) != default:
+			return False
+		omitted = True
+	return omitted
 
 
 def same_card(text, raw):
@@ -663,7 +694,7 @@ def addresses(doc, base):
 	for row in rows:
 		fields = crm_fields(row)
 		label = cstr(row.carddav_type) or ADDRESS_LABELS.get(row.address_type, "")
-		same = next((r for r in remote if fits(r[1], fields)), None)
+		same = next((r for r in remote if r[1] == fields), None)
 		if same:
 			remote.remove(same)
 			result.append({**same[0], "type": label})
@@ -682,24 +713,15 @@ def addresses(doc, base):
 	return result + [r[0] for r in base_remote if not pull.has_content(r[1])]
 
 
-def fits(remote, fields):
-	if remote == fields:
-		return True
-	unset = not remote["country"] and fields["country"] == default_country()
-	return unset and remote == {**fields, "country": remote["country"]}
-
-
 def country(row, keyed, remote):
-	unset = keyed and not keyed[1]["country"] and row.country == default_country()
-	if keyed and (not row.country or unset or keyed[1]["country"] == row.country):
+	# A resolved default may have been omitted on the wire. Preserve that spelling
+	# (including an empty string) until the local country actually changes.
+	if keyed and (not row.country or keyed[1]["country"] == row.country):
 		return keyed[0].get("country") or ""
-	spelled = next(
-		(r[0].get("country") for r in remote if row.country and r[1]["country"] == row.country), None
-	)
-	if not spelled and row.country == default_country():
-		if any(pull.has_content(r[1]) and not r[1]["country"] for r in remote):
-			return ""
-	return spelled or cstr(row.country)
+	for raw, fields in remote:
+		if row.country and fields["country"] == row.country and pull.has_content(fields):
+			return raw.get("country") or ""
+	return cstr(row.country)
 
 
 def crm_fields(row):

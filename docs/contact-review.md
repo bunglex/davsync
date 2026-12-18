@@ -55,9 +55,38 @@ Restrict System Manager access and protect backups accordingly.
 | Create separately | Import a potential duplicate as a distinct Contact. |
 | Ignore | Skip that UID on subsequent imports for this account. |
 
-Address corrections and moves require a street, city and country after applying the configured
-country default. The approval checks the locked address record for local changes. Refresh and
-check the updated proposal if someone changed the address.
+### Postal countries and pending reviews
+
+For a missing, empty or whitespace-only country, DAVSync uses **DAV Sync Settings → Default
+Country**. Leaving that setting empty uses the system country. A recognised country name,
+code or supported alias on the card takes precedence. For example, with a United Kingdom
+default, a blank country and GB compare equally. Removing France still changes the address.
+
+An unknown country stays unresolved. The original text remains in the saved vCard. On initial
+import the Address country link stays empty if no valid country can be determined. Correct
+address, Record move, Add address and automatic first-address acceptance require a street,
+city and recognised country. If the country is invalid, correct it at the source and sync
+again, or reconcile the address manually in Frappe before choosing **Keep Frappe**.
+
+DAVSync compares the accepted card, incoming card and local address using the same country
+rules. It preserves a matching remote spelling or omission on export. If a push encounters
+a new remote version differing only by omission or restoration of the default country, it
+waits for the next pull before retrying the local edit. Other concurrent edits still require
+review.
+
+### Upgrading from a3c677a
+
+This country fix has no schema changes, data patches or asset changes. Back up the site,
+deploy the revision to the bench and restart the web, worker and scheduler processes. Keep
+the existing push setting. No reimport, review deletion or address backfill is required.
+
+Confirm the effective default before deciding an older proposal. Older reviews can show a
+blank country. A genuine move can be approved directly if the revision, local snapshot,
+remote UID, ETag and card hash still match. The approval checks locked address records.
+If the comparison has changed, reopen the refreshed review and check the remaining changes.
+For an old proposal where only the default country disappeared, **Accept** on the refreshed
+empty comparison updates the accepted card without creating or disabling an Address.
+If the remote version changed, sync again before deciding.
 
 Possible duplicates use email and adapter-linked name matching. There is no automatic merge
 or interactive linking to an existing Contact. Manage ambiguous matches manually. Shared,
@@ -84,10 +113,11 @@ address before changing the selected Address. A disabled record may contain usef
 
 On a test account, import one personal address, change its street number on the server and
 sync. Check the old address stays selected until approval. Record a move and reload the
-Contact. Confirm the new selection and disabled old address. Repeat on another card using
-a correction and confirm the original address ID remains. Verify an unchanged sync creates
-no new proposal. Run the DAVSync suite with DAVSYNC_TEST_SERVER pointing at a disposable
-Radicale server to include the live protocol tests.
+Contact. Confirm the new selection and disabled old address. Repeat with a blank country
+using a correction and confirm the address ID remains. Try Add address on another card
+and confirm both links stay active and the original selection remains. Verify omission
+of just the default country creates no proposal. Run the DAVSync suite with
+DAVSYNC_TEST_SERVER pointing at a disposable Radicale server to include the live protocol tests.
 
 Resolve pending proposals before switching off the policy. Switching off restores default
 sync behaviour for future changes. It does not undo decisions. To revert the whole release,

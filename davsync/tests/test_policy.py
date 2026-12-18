@@ -1,14 +1,16 @@
+import json
 from unittest.mock import patch
 
 import frappe
 
-from davsync.carddav import policy, push
+from davsync import settings
+from davsync.carddav import policy, pull, push
 from davsync.tests.test_contacts import ContactSyncCase, FakeServer
 
 HOME = "ADR;TYPE=HOME:;;99 Example Road;Leeds;;LS1 1AA;United Kingdom"
 
 
-class TestPolicy(ContactSyncCase):
+class PolicyCase(ContactSyncCase):
 	def setUp(self):
 		super().setUp()
 		frappe.db.set_value(policy.ACCOUNT, self.account, "frappe_authoritative", 1)
@@ -32,6 +34,8 @@ class TestPolicy(ContactSyncCase):
 		row = self.row()
 		return policy.decide(row.name, action, str(row.modified))
 
+
+class TestPolicy(PolicyCase):
 	def test_move(self):
 		doc = self.start(HOME)
 		old = doc.address
@@ -359,3 +363,217 @@ class TestPolicy(ContactSyncCase):
 		self.assertEqual(doc.reload().email_id, "start@example.test")
 		self.assertRaises(frappe.ValidationError, self.decide, "Accept")
 		self.decide("Keep Frappe")
+
+
+UK = "United Kingdom"
+NO_COUNTRY = HOME.removesuffix(UK)
+MOVED = NO_COUNTRY.replace("99 Example", "100 Example")
+
+
+class TestAddressCountries(PolicyCase):
+	def setUp(self):
+		super().setUp()
+		self.config = frappe._dict(default_country="", phone_region="")
+		self.enterContext(patch.object(settings, "settings", return_value=self.config))
+		self.system_country = UK
+		original = frappe.db.get_default
+
+		def get_default(key, *args, **kwargs):
+			return self.system_country if key == "country" else original(key, *args, **kwargs)
+
+		self.enterContext(patch.object(frappe.db, "get_default", side_effect=get_default))
+
+	def test_country_resolution(self):
+		address = dict(street="1 Example Road", city="Leeds")
+		for country in (None, "", "   ", " GB ", UK):
+			self.assertEqual(pull.country_for(country), UK)
+		self.assertTrue(policy.complete_address(address))
+		self.assertEqual(pull.address_fields(address)["country"], UK)
+		self.config.default_country = "France"
+		self.assertEqual(pull.country_for(""), "France")
+		self.assertEqual(pull.country_for("Deutschland"), "Germany")
+		self.assertEqual(pull.country_for("gb"), UK)
+		self.assertIsNone(pull.country_for("Atlantis"))
+		self.assertFalse(policy.complete_address(dict(address, country="Atlantis")))
+		self.config.default_country = "Atlantis"
+		self.assertIsNone(pull.country_for(""))
+		self.config.default_country = self.system_country = None
+		self.assertFalse(policy.complete_address(address))
+		self.assertEqual(pull.country_for("FR"), "France")
+
+	def test_initial_import_and_outbound(self):
+		self.config.default_country = "France"
+		self.href = self.card("Alice", "Example", NO_COUNTRY)
+		self.assertEqual(self.pull(initial=True)["created"], 1)
+		doc = self.contact_at(self.href)
+		self.assertEqual(frappe.db.get_value("Address", doc.address, "country"), "France")
+		self.assertEqual(push.push_contact(self.account, doc.name), "unchanged")
+		frappe.db.set_value("Address", doc.address, "address_line1", "101 Example Road")
+		self.assertEqual(push.push_contact(self.account, doc.name), "updated")
+		self.assertEqual(self.remote(self.href).addresses[0]["country"], "")
+		frappe.db.set_value("Address", doc.address, "country", UK)
+		self.assertEqual(push.push_contact(self.account, doc.name), "updated")
+		self.assertEqual(self.remote(self.href).addresses[0]["country"], UK)
+
+	def test_explicit_country_and_code_round_trip(self):
+		doc = self.start(NO_COUNTRY + "FR")
+		self.assertEqual(frappe.db.get_value("Address", doc.address, "country"), "France")
+		self.assertEqual(push.push_contact(self.account, doc.name), "unchanged")
+		self.edit(";FR", ";")
+		self.assertEqual(self.row().reason, "Update")
+		self.decide("Correct address")
+		self.assertEqual(frappe.db.get_value("Address", doc.address, "country"), UK)
+
+	def test_invalid_import_is_not_defaulted(self):
+		# Exercise Document._set_defaults even on a test site without a user default.
+		template = frappe.new_doc("Address", as_dict=True)
+		template["country"] = UK
+		self.enterContext(patch.dict(frappe.local.new_doc_templates, Address=template))
+		doc = self.start(NO_COUNTRY + "Atlantis")
+		self.assertFalse(frappe.db.get_value("Address", doc.address, "country"))
+		self.assertEqual(push.push_contact(self.account, doc.name), "unchanged")
+		frappe.db.set_value("Address", doc.address, "country", UK)
+		self.assertEqual(push.push_contact(self.account, doc.name), "updated")
+		self.assertEqual(self.remote(self.href).addresses[0]["country"], UK)
+
+	def test_invalid_country_blocks_all_address_actions(self):
+		doc = self.start(HOME)
+		self.edit(HOME, MOVED + "Atlantis")
+		for action in ("Record move", "Add address", "Correct address"):
+			self.assertRaises(frappe.ValidationError, self.decide, action)
+		self.assertEqual(policy.active_addresses(doc.name), [doc.address])
+		self.assertEqual(frappe.db.get_value("Address", doc.address, "country"), UK)
+		self.assertTrue(policy.pending(self.account))
+
+	def test_omission_and_reappearance_do_not_queue_or_push(self):
+		doc = self.start(HOME)
+		for old, new in [(HOME, NO_COUNTRY), (NO_COUNTRY, NO_COUNTRY + "GB")]:
+			self.edit(old, new)
+			self.assertFalse(policy.pending(self.account))
+			self.assertEqual(doc.reload().carddav_etag, FakeServer.cards[self.href][0])
+			self.assertTrue(doc.carddav_synced_at)
+			self.assertEqual(push.push_contact(self.account, doc.name), "unchanged")
+		self.assertFalse(FakeServer.calls)
+
+	def test_push_before_pull_of_omission_does_not_overwrite_remote(self):
+		doc = self.start(HOME)
+		doc.designation = "Local"
+		doc.save()
+		self.edit(HOME, NO_COUNTRY, False)
+		self.assertEqual(push.push_contact(self.account, doc.name), "deferred")
+		self.assertFalse(policy.pending(self.account))
+		self.assertFalse(FakeServer.calls)
+		self.pull()
+		self.assertEqual(push.push_contact(self.account, doc.name), "updated")
+		self.assertEqual(self.remote(self.href).title, "Local")
+		self.assertEqual(self.remote(self.href).addresses[0]["country"], "")
+
+	def test_omission_does_not_hide_conflict(self):
+		doc = self.start(HOME)
+		frappe.db.set_value("Address", doc.address, "country", "France")
+		self.edit(HOME, MOVED)
+		self.assertEqual(self.row().reason, "Conflict")
+		self.assertEqual(push.push_contact(self.account, doc.name), "review")
+		self.assertEqual(frappe.db.get_value("Address", doc.address, "country"), "France")
+
+	def test_missing_country_correction(self):
+		doc = self.start(NO_COUNTRY)
+		old = doc.address
+		self.edit(NO_COUNTRY, MOVED)
+		self.assertEqual(self.decide("Correct address"), "Resolved")
+		self.assertEqual(doc.reload().address, old)
+		address = frappe.get_doc("Address", old)
+		self.assertEqual((address.address_line1, address.country), ("100 Example Road", UK))
+
+	def test_legacy_pending_move(self):
+		doc = self.start(HOME)
+		old = doc.address
+		self.edit(HOME, MOVED)
+		# Pre-fix reviews stored the country exactly as supplied, including an empty string.
+		row = self.row()
+		changes = json.loads(row.changes)
+		changes["addresses"]["incoming"][0]["country"] = ""
+		frappe.db.set_value(policy.REVIEW, row.name, "changes", json.dumps(changes))
+		self.assertEqual(self.decide("Record move"), "Resolved")
+		self.assertNotEqual(doc.reload().address, old)
+		previous = frappe.get_doc("Address", old)
+		self.assertTrue(previous.disabled)
+		self.assertTrue(previous.has_link("Contact", doc.name))
+		self.assertEqual((previous.address_line1, previous.country), ("99 Example Road", UK))
+		self.assertEqual(frappe.db.get_value("Address", doc.address, "country"), UK)
+		self.assertEqual(push.push_contact(self.account, doc.name), "unchanged")
+		self.pull()
+		self.assertFalse(policy.pending(self.account))
+
+	def test_missing_country_add_preserves_selection(self):
+		doc = self.start(HOME)
+		old = doc.address
+		self.edit(HOME, MOVED)
+		self.assertEqual(self.decide("Add address"), "Resolved")
+		self.assertEqual(doc.reload().address, old)
+		self.assertEqual(len(policy.active_addresses(doc.name)), 2)
+		for name in policy.active_addresses(doc.name):
+			self.assertEqual(frappe.db.get_value("Address", name, "country"), UK)
+
+	def test_auto_first_address_needs_valid_default(self):
+		frappe.db.set_value(policy.ACCOUNT, self.account, "auto_addresses", 1)
+		doc = self.start("TITLE:Original")
+		self.edit("TITLE:Original", "TITLE:Original\r\n" + NO_COUNTRY)
+		self.assertEqual(frappe.db.get_value("Address", doc.reload().address, "country"), UK)
+		self.assertFalse(policy.pending(self.account))
+
+	def test_changed_default_refreshes_pending_move(self):
+		doc = self.start(HOME)
+		self.edit(HOME, MOVED)
+		self.config.default_country = "France"
+		self.assertEqual(self.decide("Record move"), "refresh")
+		self.assertEqual(policy.active_addresses(doc.name), [doc.address])
+		self.assertEqual(json.loads(self.row().changes)["addresses"]["incoming"][0]["country"], "France")
+
+	def test_no_default_cannot_approve_move(self):
+		self.system_country = None
+		doc = self.start(HOME)
+		self.edit(HOME, MOVED)
+		self.assertRaises(frappe.ValidationError, self.decide, "Record move")
+		self.assertEqual(policy.active_addresses(doc.name), [doc.address])
+
+	def test_push_first_with_extra_remote_edit_still_requires_review(self):
+		doc = self.start(HOME)
+		doc.designation = "Local"
+		doc.save()
+		self.edit(HOME, NO_COUNTRY + "\r\nX-EXAMPLE:remote", False)
+		self.assertEqual(push.push_contact(self.account, doc.name), "review")
+		self.assertEqual(self.row().reason, "Conflict")
+		self.assertFalse(FakeServer.calls)
+
+	def test_push_first_unknown_country_is_not_an_omission(self):
+		doc = self.start(NO_COUNTRY + "Atlantis")
+		doc.designation = "Local"
+		doc.save()
+		self.edit("Atlantis", "", False)
+		self.assertEqual(push.push_contact(self.account, doc.name), "review")
+		self.assertIn("addresses", json.loads(self.row().changes))
+		self.assertFalse(FakeServer.calls)
+
+	def test_legacy_omission_only_refreshes_instead_of_moving(self):
+		doc = self.start(HOME)
+		old = doc.address
+		# Queue a raw comparison as an older installation would.
+		self.system_country = None
+		self.edit(HOME, NO_COUNTRY)
+		self.system_country = UK
+		self.assertEqual(self.decide("Record move"), "refresh")
+		self.assertEqual(json.loads(self.row().changes), {})
+		self.assertEqual(self.decide("Accept"), "Resolved")
+		self.assertEqual(doc.reload().address, old)
+		self.assertEqual(policy.active_addresses(doc.name), [old])
+		self.assertFalse(policy.pending(self.account))
+
+	def test_mixed_edit_omits_default_without_address_decision(self):
+		doc = self.start(HOME, "TITLE:Old")
+		self.edit(HOME, NO_COUNTRY, False)
+		self.edit("TITLE:Old", "TITLE:New")
+		self.assertEqual(set(json.loads(self.row().changes)), {"title"})
+		self.assertEqual(self.decide("Accept"), "Resolved")
+		self.assertEqual(doc.reload().designation, "New")
+		self.assertEqual(policy.active_addresses(doc.name), [doc.address])

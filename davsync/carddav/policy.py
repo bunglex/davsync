@@ -46,7 +46,23 @@ def digest(value):
 	return hashlib.sha256(value.encode()).hexdigest()
 
 
-def values(card):
+def comparable_addresses(addresses):
+	from davsync.carddav import pull
+
+	# Keep unknown values distinct from omissions. Do not mutate the accepted vCard.
+	result = []
+	for address in addresses:
+		raw = cstr(address.get("country")).strip()
+		result.append({**address, "country": pull.country_for(raw) or raw})
+	return sorted(result, key=vcard.address_key)
+
+
+def values(card, *, resolve_countries=True):
+	addresses = (
+		comparable_addresses(card.addresses)
+		if resolve_countries
+		else sorted(card.addresses, key=vcard.address_key)
+	)
 	return {
 		"names": [card.given, card.family, card.prefix, card.suffix, card.fn],
 		"org": card.org,
@@ -54,17 +70,17 @@ def values(card):
 		"birthday": card.birthday,
 		"emails": sorted(card.emails),
 		"phones": sorted(card.phones),
-		"addresses": sorted(card.addresses, key=vcard.address_key),
+		"addresses": addresses,
 		"notes": card.note,
 		"photo": get_content_hash(card.photo) if card.photo else None,
 	}
 
 
-def local_values(doc):
+def local_values(doc, *, resolve_countries=True):
 	from davsync.carddav import pull, push
 
 	with push.country_cache():
-		local = values(push.card_from_contact(doc))
+		local = values(push.card_from_contact(doc), resolve_countries=resolve_countries)
 	local["notes"] = doc.notes or ""
 	photo = pull.photo_file(doc)
 	local["photo"] = photo.content_hash if photo else doc.image
@@ -119,7 +135,8 @@ def snapshot(doc):
 				doc.exclude_from_address_book,
 				doc.user,
 				address_versions(doc.name),
-				local_values(doc),
+				# Keep existing snapshot hashes independent of comparison normalisation.
+				local_values(doc, resolve_countries=False),
 			],
 			sort_keys=True,
 			default=str,
@@ -510,7 +527,15 @@ def decide(change: str, action: str, revision: str):
 				else:
 					frappe.throw(_("Invalid duplicate decision."))
 			else:
-				groups = set(difference(doc, card))
+				diff = difference(doc, card)
+				# Legacy proposals stored raw countries. Recheck their meaning before
+				# applying a decision, including moves that are now just an omission.
+				proposed = json.loads(row.changes).get("addresses", {}).get("incoming")
+				current = diff.get("addresses", {}).get("incoming")
+				if (comparable_addresses(proposed) if proposed is not None else None) != current:
+					queue(account, row.resource, card.uid, row.reason, diff, doc, card, etag)
+					return "refresh"
+				groups = set(diff)
 				options = {"Keep Frappe", "Accept"}
 				if "addresses" in groups:
 					options.update(("Correct address", "Record move", "Add address"))

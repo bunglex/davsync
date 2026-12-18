@@ -13,7 +13,7 @@ from davsync.carddav.adapter import get_adapter
 from davsync.carddav.client import CardDAVClient
 from davsync.carddav.names import normalize_person, person_key
 from davsync.phone import normalize_phone
-from davsync.settings import phone_region, sync_due
+from davsync.settings import default_country, phone_region, sync_due
 
 SAVEPOINT = "carddav_pull"
 RUN_SAVEPOINT = "carddav_run"
@@ -612,6 +612,8 @@ def sync_addresses(doctype, name, title, addresses, authoritative):
 				"address_type": ADDRESS_TYPES.get(label.split(",")[0], "Other"),
 				"carddav_type": label,
 				**fields,
+				# None lets Frappe fill a user default even for an unrecognised country.
+				"country": fields["country"] or "",
 				"links": [{"link_doctype": doctype, "link_name": name}],
 			}
 		).insert(ignore_permissions=True, ignore_mandatory=True)
@@ -647,8 +649,9 @@ def countries():
 
 
 def country_for(text):
-	text = cstr(text).strip().lower()
-	return countries().get(text) if text else None
+	# Fall back only on omission, never on a failed lookup.
+	text = cstr(text).strip() or cstr(default_country()).strip()
+	return countries().get(text.lower()) if text else None
 
 
 def photo_file(doc):
