@@ -14,6 +14,7 @@ add_to_apps_screen = [
 	}
 ]
 
+before_migrate = "davsync.install.prepare_contact_identifiers"
 after_sync = "davsync.install.ensure_indexes"
 after_migrate = "davsync.install.ensure_indexes"
 

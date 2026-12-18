@@ -122,3 +122,55 @@ Radicale write. Both require exactly one PUT and a single remote resource.
 They exercise long encoded identifiers, Home and Business, retired Other, a
 repeat attempt and disabled account push. These tests simulate the gateway's
 observable responses. They do not access Microsoft services.
+
+## Recovering a populated MariaDB site after the 2701aec fixture failure
+
+In the 3088b6d schema the UID, href and ETag columns can be 140-character
+binary-collated strings. The larger Custom Fields in 2701aec triggered an
+unqualified `MODIFY carddav_uid varchar(255)` during fixture import. MariaDB
+[retains the index and requires the complete column definition](https://mariadb.com/docs/server/reference/sql-statements/data-definition/alter/alter-table#modify-column).
+Without an explicit collation the column inherits the table default. Two provider
+IDs differing only in case can then conflict within one account. MariaDB 11.8.10
+can report the duplicate as `account-NULL` even when both UIDs contain text.
+Never deduplicate provider identifiers according to the table's default collation.
+
+Frappe may commit the new Custom Field length before the physical ALTER fails.
+The before_migrate hook checks the actual schema independently of those values.
+It widens existing standard columns with explicit utf8mb4_bin, then aligns all
+three Custom Field lengths before any fixture can trigger a full Contact schema
+comparison. The hook checks both on every retry. Already correct columns and
+metadata require no changes. The existing account/UID index stays in place.
+An unexpected definition, including a wider custom column, requires inspection
+before migration. No data rewrite or contact reimport is needed.
+
+Keep the original backup and leave maintenance mode on. Upgrade the app checkout
+to the fixed revision first. From the bench directory, run the following in one
+Bash session, substituting the site, account and independently verified counts.
+The checker only reads MariaDB and requires outbound contact sync to be off.
+
+```bash
+(
+  set -e
+  site=example.local
+  proof=$(mktemp "$HOME/davsync-before.XXXXXXXX")
+  echo "Keep the fingerprint file $proof"
+  check_contacts() {
+    (cd sites && ../env/bin/python ../apps/davsync/scripts/check_carddav_migration.py \
+      "$site" 'Test Account' --total 938 --linked 937 "$@")
+  }
+  check_contacts > "$proof"
+  bench --site "$site" migrate --skip-search-index
+  bench --site "$site" clear-cache
+  check_contacts --expect "$(cat "$proof")"
+)
+```
+
+The first three counts should match the expected total, linked and distinct
+binary UID counts. A lower fourth count confirms collisions under
+utf8mb4_unicode_ci. The checker fingerprints the Contact names, DAV identifiers,
+raw card hashes, sync timestamps, selected addresses and archive/exclusion flags.
+It also checks full index coverage, final binary collations and Custom Field lengths.
+Retain the original fingerprint for any interrupted retry. If validation fails,
+keep maintenance mode on and investigate. Do not skip fixtures, disable unique
+checks, drop the key or redeploy the unsafe revision. Only reload the application
+and exit maintenance once the final check passes.
