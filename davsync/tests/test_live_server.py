@@ -213,3 +213,81 @@ class TestLiveServer(IntegrationTestCase):
 		self.assertEqual(doc.carddav_href, row.resource)
 		self.assertFalse(pull.pull(self.account)["failed"])
 		self.assertFalse(policy.pending(self.account))
+
+	def test_business_update_404_after_save(self):
+		self.check_business_update(saved=True)
+
+	def test_business_update_404_before_save(self):
+		self.check_business_update(saved=False)
+
+	def check_business_update(self, *, saved):
+		"""Radicale persists the card only in the late-error case. Use the real HTTP client."""
+		from davsync.carddav import policy, vcard, write_intent
+		from davsync.carddav.client import CardDAVError
+		from davsync.tests.test_contacts import vcf
+		from davsync.tests.test_multi_address import HOME, OTHER, WORK
+
+		frappe.db.set_value(policy.ACCOUNT, self.account, dict(frappe_authoritative=1, push_enabled=0))
+		settings = frappe.db.get_value(
+			policy.ACCOUNT, self.account, ["owner_user", "address_book_url"], as_dict=True
+		)
+		uid = "AAkALg" + tag() * 15 + "=="
+		url = f"{self.book}{uid}.vcf"
+		for fields in ((HOME, WORK, OTHER), (HOME, WORK)):
+			self.http.put(
+				url, data=vcf(uid, "Address", "Test", *fields), headers={"Content-Type": "text/vcard"}
+			).raise_for_status()
+			self.assertFalse(pull.pull(self.account)["failed"])
+		row = frappe.get_doc(policy.REVIEW, policy.pending(self.account))
+		self.assertEqual(policy.decide(row.name, "Remove address", str(row.modified)), "Resolved")
+		doc = frappe.get_doc("Contact", dict(carddav_account=self.account, carddav_uid=uid))
+		original = doc.carddav_etag
+		listed_url = self.base + doc.carddav_href
+		self.assertEqual(listed_url, url.replace("=", "%3D"))
+		work = next(a.name for a in policy.address_versions(doc.name) if a.carddav_type == "work")
+		frappe.db.set_value("Address", work, "address_line1", "55 Business Road")
+		client = CardDAVClient(self.account)
+		request = client.session.request
+		writes = []
+
+		def gateway(method, target, **kwargs):
+			if method != "PUT":
+				self.assertIn(method, ("GET", "PROPFIND", "REPORT"))
+				return request(method, target, **kwargs)
+			writes.append(target)
+			self.assertEqual(target, listed_url)
+			self.assertEqual(kwargs["headers"]["If-Match"], original)
+			self.assertNotIn("If-None-Match", kwargs["headers"])
+			self.assertEqual(
+				{a["type"]: a["street"] for a in vcard.parse(kwargs["data"].decode()).addresses},
+				{"home": "30 Test Road", "work": "55 Business Road"},
+			)
+			if saved:
+				response = request(method, target, **kwargs)
+				response.raise_for_status()
+			else:
+				response = requests.Response()
+				response._content = b""
+				response._content_consumed = True
+			response.status_code = 404
+			return response
+
+		with (
+			patch.object(client.session, "request", side_effect=gateway),
+			patch.object(write_intent, "reserve", side_effect=AssertionError("Unexpected creation")),
+		):
+			self.assertEqual(push.push_contact(self.account, doc.name), "skipped")
+			if saved:
+				self.assertEqual(push.push_contact(self.account, doc.name, settings, client), "updated")
+				self.assertEqual(push.push_contact(self.account, doc.name, settings, client), "unchanged")
+			else:
+				with self.assertRaisesRegex(CardDAVError, "404.*unchanged"):
+					push.push_contact(self.account, doc.name, settings, client)
+			self.assertEqual(writes, [listed_url])
+		response = self.http.get(url)
+		self.assertIn("55 Business Road" if saved else "50 Business Road", response.text)
+		self.assertEqual(doc.reload().carddav_etag, response.headers["ETag"])
+		self.assertEqual(doc.carddav_etag == original, not saved)
+		self.assertEqual(len(client.list_all()[0]), 1)
+		self.assertFalse(frappe.db.get_value(policy.ACCOUNT, self.account, "push_enabled"))
+		self.assertFalse(policy.pending(self.account))

@@ -11,7 +11,14 @@ from frappe.utils.background_jobs import is_job_enqueued
 
 from davsync.carddav import address_usage, policy, pull, vcard, write_intent
 from davsync.carddav.adapter import get_adapter
-from davsync.carddav.client import CardDAVClient, CardDAVError, PreconditionFailed
+from davsync.carddav.client import (
+	CardDAVClient,
+	CardDAVError,
+	PreconditionFailed,
+	ResourceNotFound,
+	TransportError,
+	check_validator,
+)
 
 MAX_PUSH_PASSES = 3
 MAX_PENDING_PUSHES = 100
@@ -257,8 +264,9 @@ def sync_card(doc, account, settings, client):
 		return "unlinked"
 	if not doc.carddav_href:
 		current = frappe.db.get_value("Contact", doc.name, UNLINK_FIELDS, as_dict=True, for_update=True)
-		if current.carddav_href:
-			doc.update(current)
+		if not current or (current.carddav_account and current.carddav_account != account):
+			raise CardDAVError("Contact account changed during push")
+		doc.update(current)
 	with country_cache():
 		return write_card(client or CardDAVClient(account), account, doc, settings.address_book_url)
 
@@ -450,6 +458,8 @@ def write_card(client, account, doc, book_url):
 	card = card_from_contact(doc)
 	href = doc.carddav_href
 	if not href:
+		if doc.carddav_uid or doc.carddav_etag or doc.carddav_raw:
+			raise CardDAVError("Incomplete contact link. Reconcile before creating a contact.")
 		new = str(uuid.uuid4()).upper()
 		card.uid = card.uid or new
 		href = f"{book_path(book_url)}{new}.vcf"
@@ -457,6 +467,9 @@ def write_card(client, account, doc, book_url):
 	if doc.carddav_href and doc.carddav_etag and same_card(text, doc.carddav_raw):
 		store(doc, {"carddav_synced_at": now_datetime()})
 		return "unchanged"
+	managed = policy.enabled(account)
+	if managed:
+		check_outgoing_addresses(doc, card)
 	if not doc.carddav_href:
 		return create_card(client, account, doc, href, card, text)
 
@@ -469,14 +482,20 @@ def write_card(client, account, doc, book_url):
 	if not doc.carddav_uid:
 		raise CardDAVError("Existing contact has no verified UID")
 
-	current_text, current_etag = client.read_card(href)
-	current = vcard.parse(current_text)
+	verified_card(text, doc.carddav_uid)
+	href, current_etag, current_text = client.read_update_target(href, doc.carddav_uid, doc.carddav_etag)
+	current = verified_card(current_text, doc.carddav_uid)
+	check_location(account, doc, href)
 
-	if current.uid != doc.carddav_uid:
-		raise CardDAVError("Remote contact UID mismatch")
-
-	if current_etag != doc.carddav_etag:
-		if policy.enabled(account):
+	if current_etag == doc.carddav_etag:
+		if not same_update(doc.carddav_raw, current.raw):
+			raise CardDAVError("Contact changed without a new ETag. Pull before retrying.")
+	elif same_update(text, current.raw):
+		# The provider may have committed a previous request before a timeout,
+		# process exit or rollback. The listed GET already proves convergence.
+		return accept_update(account, doc, href, current_etag, current)
+	else:
+		if managed:
 			# A push can beat the scheduled pull. Never merge an unseen remote revision.
 			if country_omission_only(doc.carddav_raw, current.raw):
 				# Let pull accept the new ETag before retrying the local edit.
@@ -499,30 +518,92 @@ def write_card(client, account, doc, book_url):
 		card = card_from_contact(doc)
 		card.uid = current.uid
 		text = vcard.render(card, current.raw)
+		verified_card(text, doc.carddav_uid)
 
-	# Update only the known remote version.
-	location, _etag = client.put_card(
-		href, text, current_etag
-	)
+	return update_card(client, account, doc, href, text, current_etag)
 
-	remote_href, remote_etag, remote_text = (
-		client.reconcile_card(location)
-	)
-	remote = vcard.parse(remote_text)
 
-	if remote.uid != doc.carddav_uid:
-		raise CardDAVError(
-			"Remote contact UID changed during update"
-		)
+def update_card(client, account, doc, href, text, current_etag):
+	# A failed gateway response does not tell us whether the provider saved
+	# the change. Never issue a second PUT or fall back to creation.
+	try:
+		location, reported_etag = client.put_card(href, text, current_etag)
+	except (ResourceNotFound, TransportError) as exc:
+		location, reported_etag = href, None
+		failure = "HTTP 404" if isinstance(exc, ResourceNotFound) else "transport failure"
+	else:
+		failure = None
 
+	try:
+		remote_href, remote_etag, remote_text = client.reconcile_card(location)
+		remote = verified_card(remote_text, doc.carddav_uid)
+		check_location(account, doc, remote_href)
+		check_validator(remote_etag)
+	except CardDAVError as exc:
+		if failure:
+			raise CardDAVError(f"PUT {failure}. Could not verify the outcome. Pull before retrying.") from exc
+		raise
+
+	if remote_etag == current_etag:
+		raise CardDAVError(f"PUT {failure or 'response'}. Remote ETag unchanged. Update unconfirmed.")
+	if reported_etag and reported_etag != remote_etag:
+		raise CardDAVError("Contact version changed after PUT. Pull before retrying.")
+	if failure and not same_update(text, remote.raw):
+		raise CardDAVError(f"PUT {failure}. Remote contents differ. Pull before retrying.")
+	if policy.values(vcard.parse(text)) != policy.values(remote):
+		raise CardDAVError("Contact contents differ after PUT. Pull before retrying.")
+	return accept_update(account, doc, remote_href, remote_etag, remote)
+
+
+def check_outgoing_addresses(doc, card):
+	"""Reviewed accounts must not publish ambiguous or non-correspondence locations."""
+	from davsync.carddav import address_review
+
+	rows = [row for row in policy.address_versions(doc.name) if not row.disabled]
+	if doc.address and doc.address not in {row.name for row in rows}:
+		raise CardDAVError("Reconcile the selected address and its current Contact link before pushing.")
+	if any(not row.carddav_type and row.address_type not in ("Personal", "Office", "Other") for row in rows):
+		raise CardDAVError("Confirm the correspondence role of linked addresses before pushing.")
+	groups = address_review.group(policy.comparable_addresses(card.addresses))
+	if None in groups or any(len(group) > 1 for group in groups.values()):
+		raise CardDAVError("Reconcile ambiguous contact address roles before pushing.")
+
+
+def check_location(account, doc, href):
+	if frappe.db.exists(
+		"Contact", {"carddav_account": account, "carddav_href": href, "name": ["!=", doc.name]}
+	):
+		raise CardDAVError("Contact location is linked to a different record")
+
+
+def verified_card(text, uid):
+	card = vcard.parse(text)
+	props = vcard.parse_props(card.raw)
+	if (
+		card.uid != uid
+		or card.kind == "group"
+		or sum(p.name == "UID" for p in props) != 1
+		or [(p.name, p.value.upper()) for p in props if p.name in ("BEGIN", "END")]
+		!= [("BEGIN", "VCARD"), ("END", "VCARD")]
+	):
+		raise CardDAVError("Expected a single contact with the verified UID")
+	return card
+
+
+def same_update(sent, received):
+	"""For uncertain writes compare the whole card, including opaque properties."""
+	return bool(sent) and sorted(without_rev(vcard.unfold(sent))) == sorted(without_rev(vcard.unfold(received)))
+
+
+def accept_update(account, doc, href, etag, card):
 	store(
 		doc,
 		{
 			"carddav_account": account,
-			"carddav_uid": remote.uid,
-			"carddav_href": remote_href,
-			"carddav_etag": remote_etag,
-			"carddav_raw": remote.raw,
+			"carddav_uid": card.uid,
+			"carddav_href": href,
+			"carddav_etag": etag,
+			"carddav_raw": card.raw,
 			"carddav_synced_at": now_datetime(),
 		},
 	)

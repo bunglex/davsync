@@ -1,0 +1,124 @@
+# Verifying an existing CardDAV contact after a failed PUT
+
+Keep account push off during investigation. Never clear the contact's DAV fields,
+delete a reservation, change a suffix by hand or try a creation PUT to repair an update.
+A provider can apply the change before returning an error.
+
+## What the 404 establishes
+
+At 3088b6d the existing-contact branch reached `client.put_card` only after GET
+of the linked resource, verification of its case-sensitive UID and an ETag check.
+In reviewed mode a different ETag would have deferred the write or queued review.
+The HTTP error interrupted the function before its normal GET and listing reconciliation.
+The old local ETag therefore cannot establish whether the provider committed the edit.
+
+The earlier compatibility changes preserve case-sensitive identifiers (5b830d53),
+support tokenless listing (4d642c8b), reconcile a provider-assigned Location, UID
+and ETag (2364b14f, b572a14e, 17def036), disable automatic PUT replay (6a80137f),
+protect creation (1c7683b5, 125452d6, 9d620372), guard updates (580189aa) and
+serialise account transactions (d2760c3d, 573c00ba, aeaa2ffc).
+
+DavMail's [DAV handler](https://github.com/mguessan/davmail/blob/8879a87a52024a2251b6c5a7ee4a2efde9e7ab8d/src/java/davmail/caldav/CaldavConnection.java#L362-L371)
+delegates PUT to the backend. The [Graph contact handler](https://github.com/mguessan/davmail/blob/8879a87a52024a2251b6c5a7ee4a2efde9e7ab8d/src/java/davmail/exchange/graph/GraphExchangeSession.java#L1800-L1915)
+can complete the contact PATCH, process the [photo](https://github.com/mguessan/davmail/blob/8879a87a52024a2251b6c5a7ee4a2efde9e7ab8d/src/java/davmail/exchange/graph/GraphExchangeSession.java#L2087-L2118)
+and reload the contact. A [later 404](https://github.com/mguessan/davmail/blob/8879a87a52024a2251b6c5a7ee4a2efde9e7ab8d/src/java/davmail/exchange/graph/JsonResponseHandler.java#L94-L106)
+can propagate. The [EWS handler](https://github.com/mguessan/davmail/blob/8879a87a52024a2251b6c5a7ee4a2efde9e7ab8d/src/java/davmail/exchange/ews/EwsExchangeSession.java#L1508-L1617)
+also performs work after the contact write. Other possibilities include a stale
+alias, provider-side move or deletion between requests. Determine the installed
+DavMail build, backend and failing operation from the local gateway log for the
+original request time. Retain only method, operation, status and sequence.
+Do not share mailbox paths, tokens, raw logs, identifiers or vCards.
+
+## Safe read-only inspection
+
+From the bench's sites directory, using the updated app, substitute the account
+and synthetic Contact document names and the expected street values.
+
+```bash
+cd ~/frappe-bench/sites
+"$HOME/frappe-bench/env/bin/python" ../apps/davsync/scripts/inspect_carddav_update.py \
+  example.local 'Test Account' 'Synthetic Contact' \
+  --home '30 Test Road' --work '55 Business Road'
+```
+
+The script starts a read-only transaction and allows only GET and PROPFIND.
+It prints counts and comparison results. The expected street checks do not
+replace full-card verification. It never pushes, pulls, queues or resolves a review.
+
+| Result | Action |
+| --- | --- |
+| Push enabled, unresolved account intents, pending review or failed identity check | Stop and investigate. Leave the link and reservations intact. |
+| Proposed card matches and ETag changed | The desired result is already present. Do not send another PUT. Allow normal reviewed inbound sync to converge with push off. |
+| Both cards match | The accepted and proposed data already agree with the remote. Check the individual street results as well. |
+| Only accepted card matches and ETag is unchanged | No visible correction on the server. Inspect DavMail logs and reproduce on the isolated provider before another controlled test. |
+| Unexpected extra address, changed version with different contents, missing target or neither matches | Keep push off. Check for concurrent edits, provider transformations or a move and use reviewed inbound sync. |
+
+A later inbound sync can already have advanced the accepted version. This snapshot
+alone cannot establish which gateway call failed.
+
+## Update and recovery rules
+
+- A fresh GET and depth-one listing must agree on a member and version. If the linked
+  href is absent from the listing, use only a unique listing candidate with the
+  accepted ETag, a direct GET, the exact same UID and accepted contents. A recycled
+  href, ambiguous candidate, inconsistent GET or link owned by another Contact stops
+  the update. No fuzzy matching or guessed .EML/.vcf substitution is used.
+- Only a single conditional PUT is issued per attempt. Preserve the exact provider
+  validator in If-Match. A 412 remains a conflict. An HTTP 404 or lost transport
+  response triggers read-only reconciliation. Success needs a changed, listed
+  ETag, matching identity and the complete proposed card, including opaque fields.
+  Folding, property order and REV can differ. An ordinary success also checks
+  returned versions and parsed contact values. Unexpected provider normalisation
+  can conservatively require inspection.
+- Updates reuse the durable Contact UID, href, accepted raw data and ETag. After
+  a local rollback a subsequent attempt can recognise the already-applied card
+  without sending it again. An unverified result leaves the previous link intact.
+  A future job can start a fresh checked attempt if push is enabled. A 404 never
+  converts an update into a creation. Only creation uses CardDAV Write Intent.
+  Pending or Uncertain creations continue to block account operations until reconciled.
+- Each changed linked contact now incurs an additional address-book listing. Check
+  gateway performance before enabling bulk writes. The listing contains ETags,
+  not the contents of every contact. This is not a book-wide UID duplicate scan.
+
+## Address boundaries
+
+Only enabled Addresses with current Address.links rows for this Contact supply
+postal values. Historical link IDs recorded by approved moves and removals stay
+excluded even when the location is still enabled for another party. A selected
+address, reverse link, shared Customer, Project or Site reference alone does not
+grant export permission. Reviewed writes stop for an orphaned selection, ambiguous
+roles or an untyped address outside Personal, Office and Other.
+
+A direct active Contact link to a correspondence address is a publication decision.
+Keep site-only associations in the owning app, separate from such links. A direct
+Desk edit of a shared physical Address can affect every active correspondent.
+Use the reviewed correction checks and record a move for a change of residence.
+Before wider rollout, guard manual shared edits in the owning application and
+define per-contact roles if one physical location has different uses across people.
+Preserve former Dynamic Link rows and their review history. Deleting and recreating
+a row gives it a new identity.
+
+## Deployment and isolated verification
+
+Back up the site and record the installed revision first. Check for pending app
+changes before site migration. Fast-forward the app checkout to the tested commit,
+run `bench --site <site> migrate`, clear the site cache and reload web and worker
+processes in a maintenance window. No asset or calendar change is needed. Contact
+UID and ETag capacity increases to 255 characters, href to 512. Migration retains
+binary collation. It cannot reconstruct previously lost values. Keep matching
+backups for rollback, especially after longer identifiers have been stored.
+
+Use a disposable bench with synthetic accounts only and a dedicated loopback
+Radicale test instance using the repository CI configuration. Never point the test
+suite at a real mailbox or calendar.
+
+```bash
+cd ~/frappe-bench
+DAVSYNC_TEST_SERVER=http://127.0.0.1:5232 bench --site davsync.test run-tests --app davsync
+```
+
+The HTTP tests inject a 404 either before the server write or after a real
+Radicale write. Both require exactly one PUT and a single remote resource.
+They exercise long encoded identifiers, Home and Business, retired Other, a
+repeat attempt and disabled account push. These tests simulate the gateway's
+observable responses. They do not access Microsoft services.

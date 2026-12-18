@@ -29,6 +29,7 @@ class TestAccountTransactionLock(TestCase):
                         )
 
                         self.assertEqual(len(callbacks), 1)
+                        getattr(db, other).add.assert_called_once_with(callbacks[0])
 
                         # Simulate Frappe executing the callback
                         # while its transaction context is active.

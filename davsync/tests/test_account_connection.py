@@ -8,9 +8,7 @@ from davsync.dav_sync.doctype.carddav_account.carddav_account import (
 
 class TestAccountConnection(TestCase):
 	def setUp(self):
-		patcher = patch(
-		        "davsync.carddav.write_intent.acquire_account_lock_for_transaction"
-		)
+		patcher = patch("davsync.carddav.write_intent.acquire_account_lock_for_transaction")
 		self.acquire_account_lock = patcher.start()
 		self.addCleanup(patcher.stop)
 

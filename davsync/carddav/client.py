@@ -1,4 +1,5 @@
 import posixpath
+import re
 from time import sleep
 from urllib.parse import unquote, urljoin, urlparse
 from xml.etree.ElementTree import ParseError
@@ -42,6 +43,21 @@ class CardDAVError(Exception):
 	pass
 
 
+class ResourceNotFound(CardDAVError):
+	"""HTTP 404. A gateway may have failed after applying a conditional write."""
+
+
+class TransportError(CardDAVError):
+	"""No reliable response to a DAV request."""
+
+
+def check_validator(etag):
+	# A wildcard or a list would authorize a different version. Keep the provider's
+	# single opaque token intact, including quoting and case.
+	if not etag or not re.fullmatch(r'(?:W/)?"[^"\r\n]+"|[^\s",*]+', etag):
+		raise CardDAVError("Expected one explicit contact ETag")
+
+
 class PreconditionFailed(CardDAVError):
 	pass
 
@@ -73,7 +89,7 @@ FORBIDDEN_IN_HREF = ("\\", ";", "%25")
 
 def member_url(collection, href):
 	"""The absolute URL of href when it names an object inside collection, else UnsafeURL."""
-	if any(part in href.lower() for part in FORBIDDEN_IN_HREF):
+	if "#" in href or any(part in href.lower() for part in FORBIDDEN_IN_HREF):
 		raise UnsafeURL(f"{href} is outside the collection")
 	url = urljoin(collection, href)
 	base, path = clean_path(collection), clean_path(url)
@@ -249,6 +265,40 @@ class CardDAVClient:
 	def put(self, href: str, text: str, etag: str | None) -> str:
 		return self.put_object(href, text, etag, "text/vcard; charset=utf-8")
 
+	def read_update_target(self, href, uid, etag):
+		"""Resolve a linked resource before PUT, never by constructing a path from its UID."""
+		from davsync.carddav import vcard
+
+		check_validator(etag)
+		target = self.member(href)
+		try:
+			text, current = self.read_card(href)
+		except ResourceNotFound:
+			# Only a provider-listed copy of the accepted version is eligible.
+			text, current = None, etag
+		if text is not None and vcard.parse(text).uid != uid:
+			raise CardDAVError("Remote contact UID mismatch")
+		check_validator(current)
+		listed, _, _, _ = self.list_all()
+		exact = [(h, e) for h, e in listed if self.member(h) == target]
+		if exact:
+			if text is None or len(exact) != 1 or exact[0][1] != current:
+				raise CardDAVError("Contact GET and address book listing disagree")
+			return exact[0][0], current, text
+
+		# An alias may be readable but unwritable. Require one listed target,
+		# the accepted version and a fresh direct read before changing paths.
+		candidates = [h for h, e in listed if e == etag]
+		if current != etag or len(candidates) != 1:
+			raise CardDAVError("Cannot uniquely locate the linked contact. Pull before retrying.")
+		canonical = candidates[0]
+		if sum(self.member(h) == self.member(canonical) for h, _ in listed) != 1:
+			raise CardDAVError("Ambiguous contact location")
+		data, version = self.read_card(canonical)
+		if version != etag or vcard.parse(data).uid != uid:
+			raise CardDAVError("Linked contact identity or version changed. Pull before retrying.")
+		return canonical, version, data
+
 	def reconcile_card(self, href):
 		"""Resolve a written contact to its listed resource."""
 		from davsync.carddav import vcard
@@ -265,7 +315,9 @@ class CardDAVClient:
 			if self.member(h) == target
 		]
 
-		if len(exact) == 1 and exact[0][1] == etag:
+		if exact:
+			if len(exact) != 1 or exact[0][1] != etag:
+				raise CardDAVError("Written contact GET and listing disagree")
 			return exact[0][0], etag, text
 
 		candidates = [
@@ -276,6 +328,7 @@ class CardDAVClient:
 		for remote_href, remote_etag, remote_text in self.multiget(candidates):
 			if (
 				remote_etag == etag
+				and candidates.count(remote_href) == 1
 				and vcard.parse(remote_text).uid == card.uid
 			):
 				matches.append(
@@ -307,6 +360,8 @@ class CardDAVClient:
 		"""Write a vCard and retain the server's resource location."""
 		self.require_book()
 		url = self.member(href)
+		if etag is not None:
+			check_validator(etag)
 		headers = {"Content-Type": "text/vcard; charset=utf-8"}
 		headers.update({"If-Match": etag} if etag else {"If-None-Match": "*"})
 		response = self.request(
@@ -388,7 +443,8 @@ class CardDAVClient:
 		if 300 <= status < 400:
 			raise CardDAVError(f"{method} {path} was redirected; set the final URL instead")
 		if status >= 400 and status not in allow:
-			raise CardDAVError(f"{method} {path} failed with HTTP {status}")
+			error_type = ResourceNotFound if status == 404 else CardDAVError
+			raise error_type(f"{method} {path} failed with HTTP {status}")
 		return response
 
 	def send(self, method, url, path, **kwargs):
@@ -399,7 +455,7 @@ class CardDAVClient:
 			read_capped(response)
 			return response, None
 		except requests.RequestException as exc:
-			return None, CardDAVError(f"{method} {path} failed: {type(exc).__name__}")
+			return None, TransportError(f"{method} {path} failed: {type(exc).__name__}")
 
 	@staticmethod
 	def should_retry(method, status):

@@ -4,7 +4,6 @@ from unittest.mock import Mock, patch
 from davsync.carddav import push, vcard
 from davsync.carddav.client import CardDAVError, PreconditionFailed
 
-
 HREF = "/contacts/ActualUID.vcf"
 LOCATION = "/contacts/ActualUID.EML"
 ETAG = '"original"'
@@ -19,6 +18,9 @@ REMOTE = (
 )
 
 
+UPDATED = REMOTE.replace("Test Contact", "Updated Contact")
+
+
 class TestProtectedUpdate(TestCase):
     def setUp(self):
         self.client = Mock()
@@ -29,10 +31,10 @@ class TestProtectedUpdate(TestCase):
         self.doc.carddav_etag = ETAG
         self.doc.carddav_raw = REMOTE
 
-        self.client.read_card.return_value = REMOTE, ETAG
+        self.client.read_update_target.return_value = HREF, ETAG, REMOTE
         self.client.put_card.return_value = LOCATION, ""
         self.client.reconcile_card.return_value = (
-            HREF, NEW_ETAG, REMOTE
+            HREF, NEW_ETAG, UPDATED
         )
 
         for name in (
@@ -56,7 +58,7 @@ class TestProtectedUpdate(TestCase):
 
     def test_successful_update(self):
         self.assertEqual(self.update(), "updated")
-        self.client.read_card.assert_called_once_with(HREF)
+        self.client.read_update_target.assert_called_once_with(HREF, "ActualUID", ETAG)
         self.client.put_card.assert_called_once()
         self.assertEqual(
             self.client.put_card.call_args.args[2], ETAG
@@ -69,12 +71,12 @@ class TestProtectedUpdate(TestCase):
         self.assertEqual(values["carddav_href"], HREF)
         self.assertEqual(values["carddav_etag"], NEW_ETAG)
         self.assertEqual(
-            values["carddav_raw"], vcard.parse(REMOTE).raw
+            values["carddav_raw"], vcard.parse(UPDATED).raw
         )
         self.create_card.assert_not_called()
 
     def test_stale_etag_merges_using_verified_version(self):
-        self.client.read_card.return_value = REMOTE, '"changed"'
+        self.client.read_update_target.return_value = HREF, '"changed"', REMOTE
         with patch.object(push, "take_remote_only") as merge:
             self.assertEqual(self.update(), "updated")
         merge.assert_called_once()
@@ -85,8 +87,8 @@ class TestProtectedUpdate(TestCase):
         self.store.assert_called_once()
 
     def test_wrong_uid_blocks_write(self):
-        self.client.read_card.return_value = (
-            REMOTE.replace("ActualUID", "OtherUID"), ETAG
+        self.client.read_update_target.return_value = (
+            HREF, ETAG, REMOTE.replace("ActualUID", "OtherUID")
         )
         with self.assertRaises(CardDAVError):
             self.update()

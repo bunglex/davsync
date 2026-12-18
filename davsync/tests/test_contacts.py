@@ -6,7 +6,7 @@ from frappe.tests import IntegrationTestCase
 
 from davsync.carddav import api, pull, push, vcard
 from davsync.carddav.adapter import ContactAdapter
-from davsync.carddav.client import CardDAVError, PreconditionFailed
+from davsync.carddav.client import CardDAVClient, CardDAVError, PreconditionFailed
 from davsync.tests.helpers import (
 	guard_commit,
 	make_carddav_account,
@@ -29,7 +29,8 @@ def vcf(uid, given, family, *extra):
 	return "\r\n".join(lines) + "\r\n"
 
 
-class FakeServer:
+class FakeServer(CardDAVClient):
+	address_book_url = BOOK
 	cards: dict = {}  # noqa: RUF012
 	calls: list = []  # noqa: RUF012
 	deleted: list = []  # noqa: RUF012

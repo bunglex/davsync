@@ -1,5 +1,7 @@
 # Frappe as the contact master
 
+For an existing contact PUT failure, see [safe update recovery](carddav-update-recovery.md).
+
 ## Enable on one address book
 
 Back up the database and files before upgrading. Run the normal site migration on every site

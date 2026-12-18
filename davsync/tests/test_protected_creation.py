@@ -2,8 +2,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 from davsync.carddav import push, vcard
-from davsync.carddav.client import PreconditionFailed
-
+from davsync.carddav.client import PreconditionFailed, ResourceNotFound
 
 HREF = "/contacts/provisional.vcf"
 LOCATION = "/contacts/provisional.EML"
@@ -78,6 +77,15 @@ class TestProtectedCreation(TestCase):
 		self.write_intent.complete.assert_not_called()
 		self.store.assert_not_called()
 
+	def test_creation_404_keeps_reservation_and_never_replays(self):
+		self.client.put_card.side_effect = ResourceNotFound()
+		self.assertRaises(ResourceNotFound, self.create)
+		self.client.put_card.assert_called_once_with(HREF, "test", None)
+		self.client.reconcile_card.assert_not_called()
+		self.write_intent.mark_uncertain.assert_called_once()
+		self.write_intent.complete.assert_not_called()
+		self.store.assert_not_called()
+
 	def test_failed_reconciliation_retains_reservation(self):
 		self.client.reconcile_card.side_effect = (
 			RuntimeError("identity unresolved")
@@ -112,6 +120,7 @@ class TestProtectedCreation(TestCase):
 
 	def test_new_contact_uses_protected_creation(self):
 		self.doc.carddav_href = None
+		self.doc.carddav_uid = None
 		self.doc.carddav_etag = None
 		self.doc.carddav_raw = None
 

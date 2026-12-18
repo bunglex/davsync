@@ -8,7 +8,6 @@ from frappe.database import get_db
 
 from davsync.carddav.client import CardDAVError
 
-
 DOCTYPE = "CardDAV Write Intent"
 
 
@@ -53,11 +52,11 @@ def reserve(account, contact, uid, href):
 		db.sql(
 			"""INSERT INTO `tabCardDAV Write Intent`
 			(name, creation, modified, owner, modified_by,
-			 docstatus, idx, account, contact_name,
-			 provisional_uid, requested_href, status)
+			docstatus, idx, account, contact_name,
+			provisional_uid, requested_href, status)
 			VALUES
 			(%s, NOW(), NOW(), 'Administrator', 'Administrator',
-			 0, 0, %s, %s, %s, %s, 'Pending')""",
+			0, 0, %s, %s, %s, %s, 'Pending')""",
 			(name, account, contact, uid, href),
 		)
 
@@ -81,7 +80,7 @@ def mark_uncertain(name, error):
 		db.sql(
 			"""UPDATE `tabCardDAV Write Intent`
 			SET status = 'Uncertain',
-			    last_error = %s, modified = NOW()
+			last_error = %s, modified = NOW()
 			WHERE name = %s AND status = 'Pending'""",
 			(type(error).__name__, name),
 		)
@@ -92,7 +91,7 @@ def complete(name):
 	frappe.db.sql(
 		"""UPDATE `tabCardDAV Write Intent`
 		SET status = 'Reconciled',
-		    last_error = NULL, modified = NOW()
+		last_error = NULL, modified = NOW()
 		WHERE name = %s
 		AND status IN ('Pending', 'Uncertain')""",
 		(name,),
@@ -189,12 +188,21 @@ def account_transaction_isolation():
 		or len(db.before_rollback)
 		or len(db.after_rollback)
 		or db._disable_transaction_control
-		or db.in_read_only_transaction
+		or getattr(db, "in_read_only_transaction", False)
 		or frappe.flags.read_only
 	):
 		raise CardDAVError(
 			"CardDAV operation requires a clean transaction"
 		)
+
+	if not hasattr(db, "in_read_only_transaction"):
+		# Older v16 has begin(read_only=True) but no tracking flag. MariaDB's
+		# session tx_read_only misses a transaction-specific READ ONLY. A
+		# locking read with an empty result checks it without locking any rows.
+		try:
+			db.sql("SELECT name FROM `tabCardDAV Write Intent` WHERE 1=0 FOR UPDATE")
+		except frappe.InReadOnlyMode as exc:
+			raise CardDAVError("CardDAV operation requires a clean transaction") from exc
 
 	if original == "READ COMMITTED":
 		yield

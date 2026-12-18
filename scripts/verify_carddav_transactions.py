@@ -2,12 +2,12 @@
 
 import os
 import uuid
+from contextlib import contextmanager
 
 import frappe
 
 from davsync.carddav import write_intent
 from davsync.carddav.client import CardDAVError
-
 
 SITE = "davsync-test.local"
 ACCOUNT = "DAVSync End-to-End Test"
@@ -17,6 +17,20 @@ def isolation():
     return frappe.db.sql(
         "SELECT @@SESSION.tx_isolation"
     )[0][0]
+
+
+@contextmanager
+def read_only_transaction(db):
+    if hasattr(db, "read_only"):
+        with db.read_only():
+            yield
+    else:
+        db.rollback()
+        db.begin(read_only=True)
+        try:
+            yield
+        finally:
+            db.rollback()
 
 
 def verify():
@@ -95,7 +109,7 @@ def verify():
 
     db.rollback()
 
-    with db.read_only():
+    with read_only_transaction(db):
         try:
             with write_intent.account_operation(ACCOUNT):
                 raise AssertionError("Read-only transaction accepted")
