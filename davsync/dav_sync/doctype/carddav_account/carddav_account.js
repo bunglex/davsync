@@ -52,6 +52,11 @@ function run(frm, action) {
 frappe.ui.form.on("CardDAV Account", {
 	refresh(frm) {
 		if (frm.is_new() || !frappe.user.has_role("System Manager")) return;
+		if (frm.doc.frappe_authoritative) {
+			frm.add_custom_button(__("Review contact changes"), () =>
+				frappe.set_route("List", "CardDAV Contact Change", { account: frm.doc.name, status: "Pending" })
+			);
+		}
 		actions().forEach((action) =>
 			frm.add_custom_button(
 				action.label,

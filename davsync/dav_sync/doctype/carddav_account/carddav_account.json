@@ -23,6 +23,15 @@
   "last_sync",
   "last_error",
   "last_result",
+  "policy_section",
+  "frappe_authoritative",
+  "auto_emails",
+  "auto_phones",
+  "auto_names",
+  "auto_org",
+  "auto_title",
+  "auto_birthday",
+  "auto_addresses",
   "calendar_section",
   "calendar_name",
   "calendar_url",
@@ -213,6 +222,67 @@
    "label": "Ignored Attendees",
    "options": "Ignored Attendee",
    "description": "Attendees matching these addresses or patterns are no participants; events with only such attendees are not imported."
+  },
+  {
+   "fieldname": "policy_section",
+   "label": "Incoming contact changes",
+   "fieldtype": "Section Break"
+  },
+  {
+   "fieldname": "frappe_authoritative",
+   "fieldtype": "Check",
+   "label": "Frappe is authoritative",
+   "default": "0",
+   "description": "Import new contacts. Review changes to linked contacts unless allowed below. Deletions, conflicts, possible duplicates and address replacements always need review."
+  },
+  {
+   "fieldname": "auto_emails",
+   "fieldtype": "Check",
+   "label": "Accept automatically — Email addresses",
+   "default": "1",
+   "depends_on": "eval:doc.frappe_authoritative"
+  },
+  {
+   "fieldname": "auto_phones",
+   "fieldtype": "Check",
+   "label": "Accept automatically — Phone numbers",
+   "default": "1",
+   "depends_on": "eval:doc.frappe_authoritative"
+  },
+  {
+   "fieldname": "auto_names",
+   "fieldtype": "Check",
+   "label": "Accept automatically — Names and salutations",
+   "default": "0",
+   "depends_on": "eval:doc.frappe_authoritative"
+  },
+  {
+   "fieldname": "auto_org",
+   "fieldtype": "Check",
+   "label": "Accept automatically — Company",
+   "default": "0",
+   "depends_on": "eval:doc.frappe_authoritative"
+  },
+  {
+   "fieldname": "auto_title",
+   "fieldtype": "Check",
+   "label": "Accept automatically — Job title",
+   "default": "0",
+   "depends_on": "eval:doc.frappe_authoritative"
+  },
+  {
+   "fieldname": "auto_birthday",
+   "fieldtype": "Check",
+   "label": "Accept automatically — Birthday",
+   "default": "0",
+   "depends_on": "eval:doc.frappe_authoritative"
+  },
+  {
+   "fieldname": "auto_addresses",
+   "fieldtype": "Check",
+   "label": "Accept automatically — First postal address when none exists",
+   "default": "0",
+   "depends_on": "eval:doc.frappe_authoritative"
   }
  ],
  "permissions": [
@@ -227,5 +297,5 @@
    "email": 1
   }
  ],
- "modified": "2026-11-05 12:00:00.000000"
+ "modified": "2026-12-18 12:00:00.000000"
 }

@@ -99,3 +99,33 @@ class TestLiveServer(IntegrationTestCase):
 		self.assertTrue(frappe.db.exists("Event", {"caldav_account": self.account, "caldav_uid": uid}))
 		self.http.delete(f"{self.calendar}{uid}.ics").raise_for_status()
 		self.assertEqual(sync.pull(self.account)["cancelled"], 1)
+
+	def test_authoritative_move(self):
+		from davsync.carddav import policy
+
+		frappe.db.set_value(policy.ACCOUNT, self.account, "frappe_authoritative", 1)
+		uid = f"move-{tag()}"
+		url = f"{self.book}{uid}.vcf"
+		text = (
+			f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nN:Move;Live;;;\r\nFN:Live Move\r\n"
+			"ADR;TYPE=HOME:;;99 Example Road;Leeds;;LS1 1AA;United Kingdom\r\nEND:VCARD\r\n"
+		)
+		for number in ("99", "100"):
+			self.http.put(
+				url,
+				data=text.replace("99 Example", f"{number} Example"),
+				headers={"Content-Type": "text/vcard"},
+			).raise_for_status()
+			self.assertFalse(pull.pull(self.account)["failed"])
+			doc = frappe.get_doc("Contact", dict(carddav_account=self.account, carddav_uid=uid))
+			self.assertEqual(frappe.db.get_value("Address", doc.address, "address_line1"), "99 Example Road")
+		old = doc.address
+		self.assertEqual(push.push_contact(self.account, doc.name), "review")
+		row = frappe.get_doc(policy.REVIEW, policy.pending(self.account))
+		self.assertEqual(policy.decide(row.name, "Record move", str(row.modified)), "Resolved")
+		self.assertTrue(frappe.db.get_value("Address", old, "disabled"))
+		self.assertEqual(
+			frappe.db.get_value("Address", doc.reload().address, "address_line1"), "100 Example Road"
+		)
+		self.assertFalse(pull.pull(self.account)["failed"])
+		self.assertFalse(policy.pending(self.account))

@@ -58,6 +58,9 @@ See [docs/nextcloud.md](docs/nextcloud.md) for a Nextcloud walk-through and
 
 ## How contacts are matched
 
+These are the default rules. To review incoming edits and distinguish corrections from moves,
+see [Frappe as the contact master](docs/contact-review.md).
+
 - A card that is already linked updates its contact.
 - A new card adopts an existing contact with the same e-mail address, then a contact with the same
   name linked to the same record (see `contact_link` in [docs/extending.md](docs/extending.md)).

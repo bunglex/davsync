@@ -8,7 +8,7 @@ import frappe
 from frappe.utils import add_to_date, cstr, now_datetime, validate_email_address
 from frappe.utils.background_jobs import is_job_enqueued
 
-from davsync.carddav import pull, vcard, write_intent
+from davsync.carddav import policy, pull, vcard, write_intent
 from davsync.carddav.adapter import get_adapter
 from davsync.carddav.client import CardDAVClient, CardDAVError, PreconditionFailed
 from davsync.settings import default_country
@@ -50,6 +50,12 @@ def enqueue_contact_push(doc, method=None) -> None:
 	if frappe.flags.in_carddav_pull:
 		return
 	if method == "on_trash":
+		if (
+			doc.carddav_account
+			and policy.enabled(doc.carddav_account)
+			and policy.held(doc.carddav_account, doc.name)
+		):
+			frappe.throw(frappe._("Resolve pending CardDAV changes before deleting this contact."))
 		enqueue_delete(doc)
 	elif push_accounts():
 		enqueue_push(doc.name)
@@ -141,6 +147,8 @@ def run_delete(contact, account, href, etag) -> None:
 
 
 def _run_delete(contact, account, href, etag) -> None:
+	if policy.enabled(account) and policy.held(account, contact):
+		return
 	if not frappe.db.get_value("CardDAV Account", account, "enabled") or not frappe.db.get_value(
 		"CardDAV Account", account, "push_enabled"
 	):
@@ -226,6 +234,8 @@ def push_contact(account: str, contact: str, settings=None, client=None) -> str:
 	doc = frappe.get_doc("Contact", contact)
 	if doc.carddav_account and doc.carddav_account != account:
 		return "skipped"
+	if policy.enabled(account) and policy.held(account, contact, bool(doc.carddav_href)):
+		return "review"
 	status = sync_card(doc, account, settings, client)
 	if status == "skipped":
 		store(doc, {"carddav_synced_at": now_datetime()})
@@ -267,6 +277,8 @@ def remove_card(doc, account, client, unlink, status):
 		try:
 			delete_card(client, account, doc.carddav_href, doc.carddav_etag)
 		except PreconditionFailed:
+			if policy.enabled(account):
+				raise
 			return keep_changed_card(doc, client)
 	cleared = dict.fromkeys(UNLINK_FIELDS) if unlink else {"carddav_etag": None}
 	store(doc, {**cleared, "carddav_synced_at": now_datetime()})
@@ -448,6 +460,19 @@ def write_card(client, account, doc, book_url):
 		raise CardDAVError("Remote contact UID mismatch")
 
 	if current_etag != doc.carddav_etag:
+		if policy.enabled(account):
+			# A push can beat the scheduled pull. Never merge an unseen remote revision.
+			policy.queue(
+				account,
+				href,
+				current.uid,
+				"Conflict",
+				policy.difference(doc, current),
+				doc,
+				current,
+				current_etag,
+			)
+			return "review"
 		# Merge remote-only properties using the verified resource.
 		take_remote_only(doc, current)
 		doc.carddav_raw = current.raw

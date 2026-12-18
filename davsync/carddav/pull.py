@@ -8,7 +8,7 @@ from frappe.utils import add_to_date, cstr, now_datetime, validate_email_address
 from frappe.utils.background_jobs import is_job_enqueued
 from frappe.utils.password import get_decrypted_password
 
-from davsync.carddav import vcard
+from davsync.carddav import policy, vcard
 from davsync.carddav.adapter import get_adapter
 from davsync.carddav.client import CardDAVClient
 from davsync.carddav.names import normalize_person, person_key
@@ -94,7 +94,23 @@ def pull(account: str, initial: bool = False) -> dict:
 	def present(href):
 		return href in etags or not (full or href in gone)
 
-	todo = [href for href, etag in changed if not etag or known.get(href, {}).get("carddav_etag") != etag]
+	reviews = {}
+	if policy.enabled(account):
+		reviews = {
+			row.resource: row.reason
+			for row in frappe.get_all(
+				policy.REVIEW, filters=dict(account=account, status="Pending"), fields=["resource", "reason"]
+			)
+		}
+		if full:
+			gone.update(
+				h for h, reason in reviews.items() if reason == "Possible duplicate" and h not in etags
+			)
+	todo = [
+		href
+		for href, etag in changed
+		if not etag or href in reviews or known.get(href, {}).get("carddav_etag") != etag
+	]
 	counts["skipped"] += len(changed) - len(todo)
 	notes = []
 	with pull_flags(initial):
@@ -217,16 +233,24 @@ def failure_trace(exc):
 	return "\n".join([type(exc).__name__, *(f"{f.filename}:{f.lineno} in {f.name}" for f in frames)])
 
 
-def apply_card(account, href, etag, card, initial, present=None):
+def apply_card(account, href, etag, card, initial, present=None, *, separate=False):
 	from davsync.carddav import push
 
 	if card.kind == "group":
 		return None, "skipped"
 	vcard.plain_card(card)
+	managed = policy.enabled(account)
+	if managed:
+		if not card.uid or not etag:
+			frappe.throw(frappe._("A contact UID and ETag are required for reviewed sync."))
+		if frappe.db.exists(
+			"Contact", {"carddav_account": account, "carddav_href": href, "carddav_uid": ["!=", card.uid]}
+		):
+			frappe.throw(frappe._("CardDAV resource identity changed. Check the address book."))
 	card.uid = card.uid or href
 	adapter = get_adapter()
 	name = frappe.db.get_value("Contact", {"carddav_account": account, "carddav_uid": card.uid})
-	if not name and vcard.is_company(card):
+	if not name and vcard.is_company(card) and not managed:
 		handled = adapter.company_card(card)
 		if handled is not None:
 			return handled
@@ -238,6 +262,8 @@ def apply_card(account, href, etag, card, initial, present=None):
 			reference_name=account,
 		)
 		return name, "skipped"
+	if managed and name:
+		return policy.incoming(account, name, href, etag, card)
 	if name and frappe.db.get_value("Contact", name, "exclude_from_address_book"):
 		if push.can_push(account):
 			push.push_contact(account, name)
@@ -256,7 +282,11 @@ def apply_card(account, href, etag, card, initial, present=None):
 		if excluded_by_email(account, card):
 			return None, "skipped"
 		link = adapter.contact_link(card)
-		name = adoptable_by_email(account, card) or adoptable_by_name(card, link)
+		if managed:
+			if not separate and policy.possible_duplicate(account, href, etag, card, link):
+				return None, "skipped"
+		else:
+			name = adoptable_by_email(account, card) or adoptable_by_name(card, link)
 		doc = frappe.get_doc("Contact", name) if name else frappe.new_doc("Contact")
 		if name:
 			adapter.on_adopt(doc)
@@ -274,6 +304,8 @@ def apply_card(account, href, etag, card, initial, present=None):
 	)
 	save_contact(doc, card, authoritative)
 	if outcome == "created":
+		if managed:
+			policy.select_single(doc.name)
 		doc.db_set("owner", frappe.db.get_value("CardDAV Account", account, "owner_user"))
 	if outcome == "adopted":
 		frappe.db.set_value("Contact", doc.name, "carddav_synced_at", None, update_modified=False)
@@ -354,10 +386,15 @@ def is_adoptable(name, owner):
 
 
 def adoptable_by_name(card, link):
+	matches = name_candidates(card, link)
+	return matches[0] if len(matches) == 1 else None
+
+
+def name_candidates(card, link):
 	key = person_key(card.given, card.family)
 	link_doctype = get_adapter().link_doctype
 	if not (link and link_doctype) or not key:
-		return None
+		return []
 	linked = frappe.get_all(
 		"Dynamic Link",
 		filters={"parenttype": "Contact", "link_doctype": link_doctype, "link_name": link},
@@ -374,10 +411,9 @@ def adoptable_by_name(card, link):
 		},
 		fields=["name", "first_name", "last_name"],
 	)
-	matches = [
+	return [
 		c.name for c in contacts if person_key(c.first_name, c.last_name) == key and not is_role_contact(c)
 	]
-	return matches[0] if len(matches) == 1 else None
 
 
 def is_role_contact(contact):
@@ -655,6 +691,8 @@ def archive_href(account: str, href: str) -> int:
 	names = frappe.get_all(
 		"Contact", filters={"carddav_account": account, "carddav_href": href, "archived": 0}, pluck="name"
 	)
+	if policy.enabled(account):
+		return policy.missing(account, href, names)
 	for name in names:
 		frappe.db.set_value("Contact", name, {"archived": 1, "carddav_etag": None})
 		mark_synced(name)

@@ -1,0 +1,117 @@
+{
+ "doctype": "DocType",
+ "name": "CardDAV Contact Change",
+ "module": "DAV Sync",
+ "engine": "InnoDB",
+ "autoname": "hash",
+ "sort_field": "modified",
+ "sort_order": "DESC",
+ "field_order": [
+  "account",
+  "contact_name",
+  "reason",
+  "status",
+  "changes",
+  "resource",
+  "remote_uid",
+  "etag",
+  "snapshot",
+  "remote_hash",
+  "decision",
+  "reviewer"
+ ],
+ "fields": [
+  {
+   "fieldname": "account",
+   "label": "CardDAV Account",
+   "fieldtype": "Link",
+   "read_only": 1,
+   "options": "CardDAV Account",
+   "in_list_view": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "contact_name",
+   "label": "Contact",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "in_list_view": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "reason",
+   "label": "Reason",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "in_list_view": 1
+  },
+  {
+   "fieldname": "status",
+   "label": "Status",
+   "fieldtype": "Data",
+   "read_only": 1,
+   "in_list_view": 1,
+   "search_index": 1
+  },
+  {
+   "fieldname": "changes",
+   "label": "Proposed changes",
+   "fieldtype": "Long Text",
+   "read_only": 1
+  },
+  {
+   "fieldname": "resource",
+   "label": "Resource",
+   "fieldtype": "Small Text",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "remote_uid",
+   "label": "Remote UID",
+   "fieldtype": "Small Text",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "etag",
+   "label": "ETag",
+   "fieldtype": "Small Text",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "snapshot",
+   "label": "Snapshot",
+   "fieldtype": "Small Text",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "remote_hash",
+   "label": "Remote hash",
+   "fieldtype": "Small Text",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "decision",
+   "label": "Decision",
+   "fieldtype": "Data",
+   "read_only": 1
+  },
+  {
+   "fieldname": "reviewer",
+   "label": "Reviewed by",
+   "fieldtype": "Data",
+   "read_only": 1
+  }
+ ],
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1
+  }
+ ],
+ "modified": "2026-12-18 12:00:00.000000"
+}

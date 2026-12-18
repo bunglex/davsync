@@ -18,6 +18,15 @@ class CardDAVAccount(Document):
 			self.calendar_organizer_email = frappe.db.get_value("User", self.owner_user, "email")
 		if self.is_new():
 			return
+		if any(
+			self.has_value_changed(k)
+			for k in ("frappe_authoritative", "address_book_url", "server_url", "username", "owner_user")
+		):
+			from davsync.carddav import policy, write_intent
+
+			write_intent.acquire_account_lock_for_transaction(self.name)
+			if policy.pending(self.name):
+				frappe.throw(_("Resolve pending contact changes before switching policy or account."))
 		self.validate_contact_connection()
 		url_changed = self.has_value_changed("calendar_url")
 		if url_changed or any(self.has_value_changed(f) for f in ("calendar_since", "calendar_import_all")):
