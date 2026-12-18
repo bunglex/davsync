@@ -8,7 +8,7 @@ from frappe.utils import add_to_date, cstr, now_datetime, validate_email_address
 from frappe.utils.background_jobs import is_job_enqueued
 from frappe.utils.password import get_decrypted_password
 
-from davsync.carddav import policy, vcard
+from davsync.carddav import address_usage, policy, vcard
 from davsync.carddav.adapter import get_adapter
 from davsync.carddav.client import CardDAVClient
 from davsync.carddav.names import normalize_person, person_key
@@ -570,10 +570,27 @@ def has_content(fields):
 	return any(v for k, v in fields.items() if k != "country")
 
 
-def update_address(row, values):
+def protected_address(address, doctype, name, *, moving=False):
+	# The legacy importer has no review snapshot. Lock the location before checking its uses.
+	old = frappe.get_doc("Address", address, for_update=True)
+	# Unshared work addresses are normal vCard imports in this mode.
+	if (
+		old.disabled
+		or old.is_primary_address
+		or old.is_shipping_address
+		or old.address_type in ("Billing", "Shipping")
+	):
+		return True
+	_, protected = address_usage.inspect_links(address, doctype, name, moving=moving)
+	return protected
+
+
+def update_address(row, values, doctype, name):
 	values = {k: vcard.no_markup(v) for k, v in values.items()}
 	changed = {k: values[k] for k in UPDATED_ADDRESS_FIELDS if (row.get(k) or None) != (values[k] or None)}
 	if changed:
+		if protected_address(row.name, doctype, name):
+			frappe.throw(frappe._("Cannot update a shared or historical address during import."))
 		frappe.db.set_value("Address", row.name, changed)
 
 
@@ -581,12 +598,23 @@ def address_key(fields):
 	return tuple(cstr(fields.get(k)).strip().lower() for k in ("address_line1", "city", "pincode"))
 
 
+def insert_address(doctype, name, title, fields, label):
+	return frappe.get_doc(
+		{
+			"doctype": "Address",
+			"address_title": title,
+			"address_type": ADDRESS_TYPES.get(label.split(",")[0], "Other"),
+			"carddav_type": label,
+			**fields,
+			# None lets Frappe fill a user default even for an unrecognised country.
+			"country": fields["country"] or "",
+			"links": [{"link_doctype": doctype, "link_name": name}],
+		}
+	).insert(ignore_permissions=True, ignore_mandatory=True)
+
+
 def sync_addresses(doctype, name, title, addresses, authoritative):
-	linked = frappe.get_all(
-		"Dynamic Link",
-		filters={"parenttype": "Address", "link_doctype": doctype, "link_name": name},
-		pluck="parent",
-	)
+	linked = address_usage.linked_addresses(doctype, name)
 	existing = frappe.get_all(
 		"Address",
 		filters={"name": ("in", linked or [""]), "disabled": 0},
@@ -603,35 +631,23 @@ def sync_addresses(doctype, name, title, addresses, authoritative):
 		label = cstr(address.get("type"))
 		if key in keys:
 			if authoritative and keys[key]:
-				update_address(keys[key], {**fields, "carddav_type": label})
+				update_address(keys[key], {**fields, "carddav_type": label}, doctype, name)
 			continue
-		frappe.get_doc(
-			{
-				"doctype": "Address",
-				"address_title": title,
-				"address_type": ADDRESS_TYPES.get(label.split(",")[0], "Other"),
-				"carddav_type": label,
-				**fields,
-				# None lets Frappe fill a user default even for an unrecognised country.
-				"country": fields["country"] or "",
-				"links": [{"link_doctype": doctype, "link_name": name}],
-			}
-		).insert(ignore_permissions=True, ignore_mandatory=True)
+		insert_address(doctype, name, title, fields, label)
 		keys[key] = None
 	if not authoritative:
 		return
 	for row in existing:
-		if address_key(row) not in wanted and only_linked_to(row.name, doctype, name):
-			frappe.db.set_value("Address", row.name, "disabled", 1)
-
-
-def only_linked_to(address, doctype, name):
-	links = frappe.get_all(
-		"Dynamic Link",
-		filters={"parenttype": "Address", "parent": address},
-		fields=["link_doctype", "link_name"],
-	)
-	return all((link.link_doctype, link.link_name) == (doctype, name) for link in links)
+		if address_key(row) in wanted:
+			continue
+		# Legacy automatic sync does not move Contact.address or record a reviewed move.
+		# Never retire a selected address or silently accept a destructive shared edit.
+		if protected_address(row.name, doctype, name, moving=True) or (
+			doctype == "Contact"
+			and frappe.db.get_value("Contact", name, "address", for_update=True) == row.name
+		):
+			frappe.throw(frappe._("Reconcile this selected or shared address in Frappe before importing."))
+		frappe.db.set_value("Address", row.name, "disabled", 1)
 
 
 def countries():

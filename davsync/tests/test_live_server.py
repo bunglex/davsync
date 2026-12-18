@@ -101,6 +101,12 @@ class TestLiveServer(IntegrationTestCase):
 		self.assertEqual(sync.pull(self.account)["cancelled"], 1)
 
 	def test_authoritative_move(self):
+		self.check_move(shared=False)
+
+	def test_shared_move(self):
+		self.check_move(shared=True)
+
+	def check_move(self, shared):
 		from davsync.carddav import policy
 
 		frappe.db.set_value(policy.ACCOUNT, self.account, "frappe_authoritative", 1)
@@ -120,10 +126,21 @@ class TestLiveServer(IntegrationTestCase):
 			doc = frappe.get_doc("Contact", dict(carddav_account=self.account, carddav_uid=uid))
 			self.assertEqual(frappe.db.get_value("Address", doc.address, "address_line1"), "99 Example Road")
 		old = doc.address
+		if shared:
+			# A new dependency can appear between pull and approval.
+			from davsync.tests.helpers import make_contact
+
+			other = make_contact(tag(), address=old)
 		self.assertEqual(push.push_contact(self.account, doc.name), "review")
 		row = frappe.get_doc(policy.REVIEW, policy.pending(self.account))
 		self.assertEqual(policy.decide(row.name, "Record move", str(row.modified)), "Resolved")
-		self.assertTrue(frappe.db.get_value("Address", old, "disabled"))
+		self.assertEqual(bool(frappe.db.get_value("Address", old, "disabled")), not shared)
+		if shared:
+			self.assertEqual(other.reload().address, old)
+			self.assertEqual(frappe.db.get_value("Address", old, "address_line1"), "99 Example Road")
+			self.assertEqual(policy.active_addresses(doc.name), [doc.reload().address])
+			self.assertEqual(push.push_contact(self.account, doc.name), "unchanged")
+			self.assertNotIn("99 Example Road", self.http.get(url).text)
 		self.assertEqual(
 			frappe.db.get_value("Address", doc.reload().address, "address_line1"), "100 Example Road"
 		)

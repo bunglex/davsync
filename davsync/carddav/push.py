@@ -9,7 +9,7 @@ import frappe
 from frappe.utils import add_to_date, cstr, now_datetime, validate_email_address
 from frappe.utils.background_jobs import is_job_enqueued
 
-from davsync.carddav import policy, pull, vcard, write_intent
+from davsync.carddav import address_usage, policy, pull, vcard, write_intent
 from davsync.carddav.adapter import get_adapter
 from davsync.carddav.client import CardDAVClient, CardDAVError, PreconditionFailed
 
@@ -92,8 +92,10 @@ def enqueue_delete(doc):
 def on_address_update(doc, method=None) -> None:
 	if frappe.flags.in_carddav_pull or not push_accounts():
 		return
-	for link in doc.get("links") or []:
-		if link.link_doctype == "Contact" and link.link_name:
+	links = doc.get("links") or []
+	history = address_usage.former_links(links)
+	for link in links:
+		if link.link_doctype == "Contact" and link.link_name and link.name not in history:
 			enqueue_push(link.link_name)
 
 
@@ -668,11 +670,7 @@ def phones(doc, base):
 
 
 def addresses(doc, base):
-	linked = frappe.get_all(
-		"Dynamic Link",
-		filters={"parenttype": "Address", "link_doctype": "Contact", "link_name": doc.name},
-		pluck="parent",
-	)
+	linked = address_usage.linked_addresses("Contact", doc.name)
 	rows = frappe.get_all(
 		"Address",
 		filters={"name": ("in", linked or [""]), "disabled": 0},

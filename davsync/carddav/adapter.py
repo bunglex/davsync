@@ -22,6 +22,10 @@ class ContactAdapter:
 		"""Handle a company vCard without a contact; returns (name, outcome) or None to import it as a contact."""
 		return None
 
+	def address_in_use(self, address: str) -> bool:
+		"""Protect additional address uses not represented by stored Frappe Link fields."""
+		return False
+
 	def is_shared(self, contact: str) -> bool:
 		"""Whether every account sees this contact, not only the account owner's own ones."""
 		return False

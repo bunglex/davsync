@@ -64,9 +64,16 @@ class TestPolicy(PolicyCase):
 		address.append("links", dict(link_doctype="Contact", link_name=self.contact_at(other).name))
 		address.save()
 		self.edit("99 Example", "100 Example")
-		for action in ("Correct address", "Record move"):
-			self.assertRaises(frappe.ValidationError, self.decide, action)
+		self.assertRaises(frappe.ValidationError, self.decide, "Correct address")
+		self.assertEqual(self.decide("Record move"), "Resolved")
 		self.assertFalse(address.reload().disabled)
+		self.assertEqual(address.address_line1, "99 Example Road")
+		self.assertEqual(policy.active_addresses(self.contact_at(other).name), [address.name])
+		self.assertEqual(policy.active_addresses(doc.name), [doc.reload().address])
+		self.assertTrue(address.has_link("Contact", doc.name))
+		self.assertTrue(address.has_link("Contact", self.contact_at(other).name))
+		self.assertEqual(push.push_contact(self.account, doc.name), "unchanged")
+		self.assertFalse(FakeServer.calls)
 
 	def test_defaults(self):
 		doc = self.start("EMAIL;TYPE=HOME:a@example.test", "TEL;TYPE=CELL:+441234567890")

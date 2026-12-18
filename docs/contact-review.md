@@ -45,15 +45,68 @@ Restrict System Manager access and protect backups accordingly.
 | --- | --- |
 | Accept | Apply the proposed field groups. |
 | Keep Frappe | Retain local fields and schedule the normal outgoing sync if push is enabled. The existing exporter preserves remote-only fields such as notes and photos. |
-| Correct address | Update the same eligible address and select it. |
-| Record move | Disable the previous eligible address, retain its link and select the new address. |
-| Add address | Keep the old address active. Select the new one if it is the first address. |
+| Correct address | Fix a private location in place and keep its ID. Shared or historical locations require manual review. |
+| Record move | Create and select a new Address. Preserve the old location and link. Disable it only when eligible and no longer in use. |
+| Add address | Keep all current addresses and the existing selection. Select the new one only for a first address. |
 | Keep locally | After a confirmed remote deletion, unlink and exclude the Contact from export. |
 | Archive | After a confirmed remote deletion, archive the Contact in Frappe. |
 | Restore and review | Reactivate the archived or excluded Contact. Review its incoming fields in a second step. |
 | Keep inactive | Leave the local Contact inactive, unlink it and ignore this remote UID. The remote card remains in place. |
 | Create separately | Import a potential duplicate as a distinct Contact. |
 | Ignore | Skip that UID on subsequent imports for this account. |
+
+### Shared locations and move history
+
+Use **Record move** when a person has changed location. The original Address keeps its
+postal fields and all its Dynamic Links. The new Address links only to the moving Contact.
+The resolved review records the Contact, previous and new Address IDs, the original link
+row, reviewer and decision time (last modification). Keep those reviews. Deleting one
+can make a former address appear current again. Frappe also checks these new Link fields
+during renames and deletions.
+
+DAVSync treats that specific Contact link as historical, even when somebody else still
+uses the Address. This applies to comparison, address selection, import, outbound vCards
+and address update notifications. The next resident can move later. Once the last active
+use ends in a reviewed move, a private Personal or Other address can be disabled.
+There is no background cleanup when other applications remove their references.
+Ordinary Frappe linked lists can still show the historical link. Use `Contact.address` for
+the selection and `davsync.carddav.policy.active_addresses(contact_name)` for DAVSync's
+current linked locations. A deliberately recreated link has a new row ID and is current.
+
+At approval DAVSync locks and checks the address and its links again. It checks both
+directions of Dynamic Links and searches stored Link fields targeting Address, including
+Custom Fields, child tables and Singles. A Customer, Project or custom property record
+can protect an Address without appearing in its Links table. Only the mover's own
+`Contact.address` selection and its current Address link are exempt. An unselected
+second contact's link still counts. Cancelled inbound records do not require an enabled
+location, but still prevent correction. For other statuses DAVSync conservatively
+keeps the location enabled. Ordinary comments, views, notifications and audit logs
+do not establish occupancy. Unknown lookup errors stop approval. See
+[extending DAVSync](extending.md) for external or unconventional references.
+
+**Correct address** changes the location for every use of that ID. It is blocked for
+a shared address or a previous location in move history. Billing, shipping, preferred
+and business addresses always stay enabled on a reviewed move and cannot be corrected
+here. **Add address** never edits an existing location. A different flat on the same
+street and postcode can be added. An identical postal address with just a new label
+requires manual reconciliation.
+
+A move or correction needs one active linked Address and one incoming address. If there
+are multiple current locations, use **Add address** for a genuine addition. Reconcile
+ambiguous replacements, missing backlinks and stale selections in Frappe before using
+**Keep Frappe**. Outside the review policy, automatic import refuses a change that
+would overwrite a shared address or disable a shared or selected location. The card
+remains unsynchronised for manual reconciliation.
+
+### Upgrading from a6a4865
+
+Back up the site and use a disposable site first. Pause sync during deployment, run
+the normal site migration to add the move history fields, refresh the app assets and
+restart the processes before resuming. Keep outbound contact sync off if it was off.
+There is no automatic data repair or reimport. Earlier moves keep their existing
+disabled Address and link. Check those links before manually enabling an earlier
+location, since older decisions did not record the specific link ID. Rolling back to
+code that ignores history can expose former addresses on outgoing cards.
 
 ### Postal countries and pending reviews
 
@@ -74,11 +127,9 @@ a new remote version differing only by omission or restoration of the default co
 waits for the next pull before retrying the local edit. Other concurrent edits still require
 review.
 
-### Upgrading from a3c677a
+### Earlier country fix (a3c677a to a6a4865)
 
-This country fix has no schema changes, data patches or asset changes. Back up the site,
-deploy the revision to the bench and restart the web, worker and scheduler processes. Keep
-the existing push setting. No reimport, review deletion or address backfill is required.
+The country fix alone required no schema migration. The shared address upgrade above does.
 
 Confirm the effective default before deciding an older proposal. Older reviews can show a
 blank country. A genuine move can be approved directly if the revision, local snapshot,
@@ -89,9 +140,7 @@ empty comparison updates the accepted card without creating or disabling an Addr
 If the remote version changed, sync again before deciding.
 
 Possible duplicates use email and adapter-linked name matching. There is no automatic merge
-or interactive linking to an existing Contact. Manage ambiguous matches manually. Shared,
-billing, shipping and multiple addresses can require manual reconciliation. Check any custom
-references outside standard Dynamic Links before correcting an address. Local archiving and
+or interactive linking to an existing Contact. Manage ambiguous matches manually. Local archiving and
 exclusion retain their normal outgoing deletion behaviour.
 
 ## Check for stale selections
@@ -113,7 +162,10 @@ address before changing the selected Address. A disabled record may contain usef
 
 On a test account, import one personal address, change its street number on the server and
 sync. Check the old address stays selected until approval. Record a move and reload the
-Contact. Confirm the new selection and disabled old address. Repeat with a blank country
+Contact. Confirm the new selection and disabled old private address. Repeat with another Contact
+selecting the same Address without a backlink. Verify that correction is blocked, moving
+keeps the old address enabled, and only the new address appears in the mover's vCard.
+Check the previous and new IDs on the resolved review. Repeat with a blank country
 using a correction and confirm the address ID remains. Try Add address on another card
 and confirm both links stay active and the original selection remains. Verify omission
 of just the default country creates no proposal. Run the DAVSync suite with

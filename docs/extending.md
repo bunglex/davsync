@@ -22,6 +22,7 @@ Subclass `davsync.carddav.adapter.ContactAdapter` and override what you need.
 | `contact_link(card)` | `None` | Name of the `link_doctype` record a card belongs to, e.g. found by e-mail domain or `card.org`. New contacts get the link; name matching only adopts contacts linked to the same record. |
 | `organization_name(doc)` | `doc.company_name` | The `ORG` written to the vCard. |
 | `company_card(card)` | `None` | Handle a company vCard (no person name) yourself and return `(name, outcome)`, outcome being one of `organizations` or `skipped`. `None` imports it as a contact. |
+| `address_in_use(address)` | `False` | Return true to protect a location referenced outside stored Frappe links. Receives the Address ID. |
 | `is_shared(contact)` | `False` | Whether a contact belongs into every account's address book, not only its owner's. |
 | `visible_condition(user)` | owner only | SQL on `` `tabContact` `` that matches the same contacts as `is_shared` plus the user's own. |
 | `keep_email(row)` | `False` | Keep a `Contact Email` row although the card no longer lists it. |
@@ -51,6 +52,13 @@ class CustomerContacts(ContactAdapter):
 			" where dl.parent = `tabContact`.`name` and dl.link_doctype = 'Customer'))"
 		)
 ```
+
+For a new DocType, use a Link with options `Address` or a Dynamic Link with its type
+field set to `Address`. DAVSync discovers these from Frappe metadata. An Address's own
+`links` table is checked separately. Use `address_in_use` for virtual records, external
+registries, text identifiers or application-specific reservations. It can add protection
+only. Use a read-only lookup across all relevant records, regardless of reviewer
+permissions. Let lookup errors propagate so the transaction aborts safely.
 
 When a linked record is renamed, enqueue a push for its contacts with
 `davsync.carddav.push.enqueue_push(contact)` from your own `doc_events`.

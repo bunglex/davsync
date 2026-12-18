@@ -10,11 +10,11 @@ from frappe import _
 from frappe.core.doctype.file.utils import get_content_hash
 from frappe.utils import cstr, now_datetime
 
-from davsync.carddav import vcard
+from davsync.carddav import address_usage, vcard
 from davsync.carddav.adapter import get_adapter
 
 ACCOUNT = "CardDAV Account"
-REVIEW = "CardDAV Contact Change"
+REVIEW = address_usage.REVIEW
 GROUPS = ("emails", "phones", "names", "org", "title", "birthday", "addresses")
 
 
@@ -89,13 +89,7 @@ def local_values(doc, *, resolve_countries=True):
 
 def address_versions(name):
 	# Lock linked address rows before comparing the proposal and keep locks until commit.
-	linked = frappe.db.get_values(
-		"Dynamic Link",
-		filters=dict(parenttype="Address", link_doctype="Contact", link_name=name),
-		fieldname="parent",
-		pluck=True,
-		for_update=True,
-	)
+	linked = address_usage.linked_addresses("Contact", name, lock=True)
 	if not linked:
 		return []
 	return frappe.db.get_values(
@@ -226,11 +220,7 @@ def possible_duplicate(account, href, etag, card, link):
 
 
 def active_addresses(name):
-	linked = frappe.get_all(
-		"Dynamic Link",
-		filters=dict(parenttype="Address", link_doctype="Contact", link_name=name),
-		pluck="parent",
-	)
+	linked = address_usage.linked_addresses("Contact", name)
 	return (
 		frappe.get_all("Address", filters={"name": ["in", linked], "disabled": 0}, pluck="name")
 		if linked
@@ -337,8 +327,7 @@ def apply(doc, card, href, etag, groups, action):
 		pull.set_emails(doc, email_card(card, strict=True).emails, True)
 	if "phones" in groups:
 		pull.set_phones(doc, card.phones, True)
-	if "addresses" in groups:
-		change_address(doc, card, action)
+	move = change_address(doc, card, action) if "addresses" in groups else None
 	if groups:
 		doc.save(ignore_permissions=True)
 	if "photo" in groups:
@@ -355,6 +344,7 @@ def apply(doc, card, href, etag, groups, action):
 	)
 	if outgoing and push.can_push(doc.carddav_account):
 		push.enqueue_push(doc.name)
+	return move
 
 
 def complete_address(addr):
@@ -368,51 +358,50 @@ def change_address(doc, card, action):
 	from davsync.carddav import pull
 
 	rows = active_addresses(doc.name)
-	if len(card.addresses) != 1 or len(rows) > 1 or (doc.address and doc.address not in rows):
+	if len(card.addresses) != 1 or (doc.address and doc.address not in rows):
 		frappe.throw(_("Reconcile these addresses manually in Frappe, then choose Keep Frappe."))
 	addr = card.addresses[0]
 	fields = pull.address_fields(addr)
 	if not complete_address(addr):
 		frappe.throw(_("Enter a street, city and country in Frappe before replacing this address."))
 	label = cstr(addr.get("type"))
-	if rows and action != "Add address":
+	if action in ("Correct address", "Record move"):
+		if len(rows) != 1:
+			frappe.throw(_("Select a single active address to replace in Frappe."))
 		old = frappe.get_doc("Address", rows[0], for_update=True)
 		old.check_permission("write")
-		if old.address_type not in ("Personal", "Other") or old.is_primary_address or old.is_shipping_address:
-			frappe.throw(_("Manage billing, shipping and business addresses directly in Frappe."))
-		links = frappe.db.get_values(
-			"Dynamic Link",
-			filters=dict(parenttype="Address", parent=old.name),
-			as_dict=True,
-			fieldname=["link_doctype", "link_name"],
-			for_update=True,
+		link, protected = address_usage.inspect_links(
+			old.name, "Contact", doc.name, moving=action == "Record move"
 		)
-		if (
-			not links
-			or any((link.link_doctype, link.link_name) != ("Contact", doc.name) for link in links)
-			or frappe.db.get_value(
-				"Contact", {"address": old.name, "name": ["!=", doc.name]}, "name", for_update=True
-			)
-		):
-			frappe.throw(_("This address is shared. Resolve the links in Frappe first."))
+		if not link or old.disabled:
+			frappe.throw(_("The address links have changed. Reconcile them in Frappe first."))
+		protected = protected or address_usage.reserved(old)
 		if action == "Correct address":
+			if protected:
+				frappe.throw(_("This address is shared, historical or reserved. Manage it in Frappe."))
 			old.update(fields)
 			old.carddav_type = label
 			old.save(ignore_permissions=True)
 			doc.address = old.name
 			return
-		if action != "Record move":
-			frappe.throw(_("Choose correction, move or additional address."))
-		old.disabled = 1
-		old.save(ignore_permissions=True)
-	elif action in ("Correct address", "Record move"):
-		frappe.throw(_("No active address to replace."))
-	pull.sync_addresses("Contact", doc.name, doc.full_name or doc.name, [addr], False)
-	added = set(active_addresses(doc.name)) - set(rows)
-	if len(added) != 1:
-		frappe.throw(_("Could not identify one new address."))
+	elif rows and action != "Add address":
+		frappe.throw(_("Choose correction, move or additional address."))
+
+	# A different flat can have the same street, town and postcode. Do not use the
+	# legacy importer's coarse match to update or reuse an existing location.
+	for name in rows:
+		existing = frappe.db.get_value("Address", name, list(fields), as_dict=True, for_update=True)
+		if all(cstr(existing[k]).strip().casefold() == cstr(v).strip().casefold() for k, v in fields.items()):
+			frappe.throw(_("This contact already has that address. Reconcile it in Frappe first."))
+	new = pull.insert_address("Contact", doc.name, doc.full_name or doc.name, fields, label)
 	if not rows or action == "Record move":
-		doc.address = added.pop()
+		doc.address = new.name
+	if action == "Record move":
+		if not protected:
+			frappe.db.set_value("Address", old.name, "disabled", 1)
+		return dict(
+			moved_contact=doc.name, previous_address=old.name, new_address=new.name, previous_link=link
+		)
 
 
 def missing(account, href, names):
@@ -471,6 +460,7 @@ def decide(change: str, action: str, revision: str):
 				)
 			return "refresh"
 	status = "Resolved"
+	move = None
 	with pull.pull_flags(False):
 		if row.reason == "Remote deletion":
 			if action not in ("Keep locally", "Archive"):
@@ -543,10 +533,16 @@ def decide(change: str, action: str, revision: str):
 					frappe.throw(_("Invalid change decision."))
 				if action == "Keep Frappe":
 					groups.clear()
-				apply(doc, card, row.resource, etag, groups, action)
+				move = apply(doc, card, row.resource, etag, groups, action)
 	frappe.db.set_value(
 		REVIEW,
 		row.name,
-		dict(status=status, decision=action, reviewer=frappe.session.user, contact_name=row.contact_name),
+		dict(
+			status=status,
+			decision=action,
+			reviewer=frappe.session.user,
+			contact_name=row.contact_name,
+			**(move or {}),
+		),
 	)
 	return status

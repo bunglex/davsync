@@ -10,8 +10,8 @@ frappe.ui.form.on("CardDAV Contact Change", {
 		const addresses = JSON.parse(frm.doc.changes).addresses;
 		if (addresses) {
 			actions.splice(actions.indexOf("Accept"), 1);
-			if (addresses.incoming.length === 1 && addresses.frappe.length <= 1) {
-				if (addresses.frappe.length) actions.push("Correct address", "Record move");
+			if (addresses.incoming.length === 1) {
+				if (addresses.frappe.length === 1) actions.push("Correct address", "Record move");
 				actions.push("Add address");
 			}
 		}
