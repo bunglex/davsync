@@ -129,3 +129,26 @@ class TestLiveServer(IntegrationTestCase):
 		)
 		self.assertFalse(pull.pull(self.account)["failed"])
 		self.assertFalse(policy.pending(self.account))
+
+	def test_renamed_card_with_pending_change(self):
+		from davsync.carddav import policy
+
+		frappe.db.set_value(policy.ACCOUNT, self.account, "frappe_authoritative", 1)
+		uid = f"rename-{tag()}"
+		self.put_card(uid, "Before", "Rename")
+		self.assertEqual(pull.pull(self.account)["created"], 1)
+		doc = frappe.get_doc("Contact", dict(carddav_account=self.account, carddav_uid=uid))
+		old = f"{self.book}{uid}.vcf"
+		new = f"{self.book}moved-{uid}.vcf"
+		data = self.http.get(old).text.replace("Before", "After")
+		self.http.delete(old).raise_for_status()
+		self.http.put(new, data=data, headers={"Content-Type": "text/vcard"}).raise_for_status()
+		self.assertFalse(pull.pull(self.account)["failed"])
+		self.assertEqual(doc.reload().first_name, "Before")
+		row = frappe.get_doc(policy.REVIEW, policy.pending(self.account))
+		self.assertTrue(row.resource.endswith(f"moved-{uid}.vcf"))
+		self.assertEqual(policy.decide(row.name, "Accept", str(row.modified)), "Resolved")
+		self.assertEqual(doc.reload().first_name, "After")
+		self.assertEqual(doc.carddav_href, row.resource)
+		self.assertFalse(pull.pull(self.account)["failed"])
+		self.assertFalse(policy.pending(self.account))

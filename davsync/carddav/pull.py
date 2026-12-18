@@ -95,7 +95,8 @@ def pull(account: str, initial: bool = False) -> dict:
 		return href in etags or not (full or href in gone)
 
 	reviews = {}
-	if policy.enabled(account):
+	managed = policy.enabled(account)
+	if managed:
 		reviews = {
 			row.resource: row.reason
 			for row in frappe.get_all(
@@ -104,7 +105,9 @@ def pull(account: str, initial: bool = False) -> dict:
 		}
 		if full:
 			gone.update(
-				h for h, reason in reviews.items() if reason == "Possible duplicate" and h not in etags
+				h
+				for h, reason in reviews.items()
+				if reason in ("Possible duplicate", "Inactive contact") and h not in etags
 			)
 	todo = [
 		href
@@ -114,7 +117,12 @@ def pull(account: str, initial: bool = False) -> dict:
 	counts["skipped"] += len(changed) - len(todo)
 	notes = []
 	with pull_flags(initial):
-		for href, etag, text in client.multiget(todo) if todo else []:
+		cards = client.multiget(todo) if todo else []
+		if managed and set(todo) != {h for h, _tag, _text in cards}:
+			counts["failed"] += 1
+			notes.append(frappe._("Incomplete address book response. Retrying this batch."))
+			cards = []
+		for href, etag, text in cards:
 			counts[pull_one(account, href, etag or etags.get(href), text, initial, present)] += 1
 		if full and not initial:
 			missing = {href for href, row in known.items() if href not in etags and not row.archived}
@@ -124,6 +132,9 @@ def pull(account: str, initial: bool = False) -> dict:
 				)
 			else:
 				gone |= missing
+		# A failed download may be the new location of a supposedly deleted contact.
+		if managed and counts["failed"]:
+			gone.clear()
 		for href in gone:
 			counts["archived"] += archive_href(account, href)
 	if counts["failed"]:
@@ -279,12 +290,13 @@ def apply_card(account, href, etag, card, initial, present=None, *, separate=Fal
 		fill_contact(doc, card, adapter.contact_link(card), authoritative)
 		outcome = "updated"
 	else:
-		if excluded_by_email(account, card):
+		if excluded_by_email(account, policy.email_card(card) if managed else card):
 			return None, "skipped"
 		link = adapter.contact_link(card)
 		if managed:
 			if not separate and policy.possible_duplicate(account, href, etag, card, link):
 				return None, "skipped"
+			card = policy.email_card(card, strict=True)
 		else:
 			name = adoptable_by_email(account, card) or adoptable_by_name(card, link)
 		doc = frappe.get_doc("Contact", name) if name else frappe.new_doc("Contact")

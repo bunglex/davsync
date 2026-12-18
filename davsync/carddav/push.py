@@ -1,3 +1,4 @@
+import json
 import re
 import uuid
 from contextlib import contextmanager
@@ -332,10 +333,24 @@ def pending_contacts(account, owner):
 		},
 		as_dict=True,
 	)
+	blocked = set()
+	candidates = set()
+	if policy.enabled(account):
+		for change in frappe.get_all(
+			policy.REVIEW,
+			filters=dict(account=account, status="Pending"),
+			fields=["contact_name", "reason", "changes"],
+		):
+			if change.contact_name:
+				blocked.add(change.contact_name)
+			elif change.reason == "Possible duplicate":
+				candidates.update(json.loads(change.changes)["candidates"])
 	due = (
 		row.name
 		for row in rows
-		if not frappe.cache.get_value(failed_key(row.name))
+		if row.name not in blocked
+		and not (row.hrefless and row.name in candidates)
+		and not frappe.cache.get_value(failed_key(row.name))
 		and not (row.hrefless and is_job_enqueued(push_job(row.name)))
 	)
 	return list(islice(due, MAX_PENDING_PUSHES))

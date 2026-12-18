@@ -23,7 +23,15 @@ A field group compares the incoming and current Frappe values with the last acce
 A local edit to a different group survives an automatic change. A change to the same group
 with different values requires review. Reducing the number of emails or phones, clearing a
 group, changing an existing address, notes and photos also require review. A replacement
-email or phone with the same number of entries can still qualify for automatic sync.
+email or phone with the same number of distinct entries can still qualify for automatic sync.
+Repeated values after normalisation require review. An email change on a Contact linked
+to a User or an incoming match with an existing User also requires review. Check the
+User link before accepting an email change. A new card that matches a User goes to the
+possible duplicate queue. Use one valid email address per entry.
+
+A card moved within the same address book retains its identity by UID. If a batch returns
+only some of the requested cards, DAVSync holds the sync token and retries the batch.
+An outstanding review does not consume a place in the scheduled push batch.
 
 Open **Review contact changes** on the account. A mixed proposal stays together. Accepting
 an address decision also accepts the other proposed fields. If only some fields are suitable,
@@ -42,8 +50,14 @@ Restrict System Manager access and protect backups accordingly.
 | Add address | Keep the old address active. Select the new one if it is the first address. |
 | Keep locally | After a confirmed remote deletion, unlink and exclude the Contact from export. |
 | Archive | After a confirmed remote deletion, archive the Contact in Frappe. |
+| Restore and review | Reactivate the archived or excluded Contact. Review its incoming fields in a second step. |
+| Keep inactive | Leave the local Contact inactive, unlink it and ignore this remote UID. The remote card remains in place. |
 | Create separately | Import a potential duplicate as a distinct Contact. |
 | Ignore | Skip that UID on subsequent imports for this account. |
+
+Address corrections and moves require a street, city and country after applying the configured
+country default. The approval checks the locked address record for local changes. Refresh and
+check the updated proposal if someone changed the address.
 
 Possible duplicates use email and adapter-linked name matching. There is no automatic merge
 or interactive linking to an existing Contact. Manage ambiguous matches manually. Shared,

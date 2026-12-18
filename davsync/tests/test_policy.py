@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import frappe
 
 from davsync.carddav import policy, push
@@ -211,3 +213,149 @@ class TestPolicy(ContactSyncCase):
 		self.pull()
 		self.decide("Archive")
 		self.assertTrue(doc.reload().archived)
+
+	def test_moved_resource_and_edit(self):
+		doc = self.start("TITLE:Old")
+		self.edit("TITLE:Old", "TITLE:New", False)
+		new = self.href.replace(".vcf", "-moved.vcf")
+		FakeServer.cards[new] = FakeServer.cards.pop(self.href)
+		FakeServer.deleted = [self.href]
+		self.pull()
+		self.assertEqual(self.row().resource, new)
+		FakeServer.full = True
+		self.pull()
+		self.decide("Accept")
+		self.assertEqual(doc.reload().designation, "New")
+		self.assertEqual(doc.carddav_href, new)
+
+	def test_incomplete_fetch_retries(self):
+		self.start()
+		frappe.db.set_value(policy.ACCOUNT, self.account, "sync_token", "prior")
+		with patch.object(FakeServer, "multiget", return_value=[]):
+			self.edit("Alice", "Alicia", False)
+			self.assertTrue(self.pull()["failed"])
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "prior")
+
+	def test_case_duplicate(self):
+		doc = self.start("EMAIL:one@example.test", "EMAIL:two@example.test")
+		self.edit("two@example.test", "ONE@example.test")
+		self.assertEqual(len(doc.reload().email_ids), 2)
+		self.assertTrue(policy.pending(self.account))
+
+	def test_phone_duplicate(self):
+		doc = self.start("TEL;TYPE=CELL:+441234567890", "TEL;TYPE=CELL:+441234567891")
+		self.edit("+441234567891", "+44 1234 567890")
+		self.assertEqual(len(doc.reload().phone_nos), 2)
+		self.assertTrue(policy.pending(self.account))
+
+	def test_reappearing_archived_contact(self):
+		doc = self.start("TITLE:Old")
+		card = FakeServer.cards.pop(self.href)
+		FakeServer.deleted = [self.href]
+		self.pull()
+		self.decide("Archive")
+		FakeServer.deleted = []
+		FakeServer.cards[self.href] = card
+		self.edit("TITLE:Old", "TITLE:New")
+		self.assertEqual(self.row().reason, "Inactive contact")
+		self.assertRaises(frappe.ValidationError, self.decide, "Accept")
+		self.decide("Restore and review")
+		self.assertFalse(doc.reload().archived)
+		self.assertEqual(push.push_contact(self.account, doc.name), "review")
+		self.decide("Accept")
+		push.push_contact(self.account, doc.name)
+		self.assertIn(self.href, FakeServer.cards)
+		self.assertEqual(doc.reload().designation, "New")
+
+	def test_keep_excluded(self):
+		doc = self.start("TITLE:Old")
+		frappe.db.set_value("Contact", doc.name, "exclude_from_address_book", 1)
+		self.edit("TITLE:Old", "TITLE:New")
+		self.decide("Keep inactive")
+		self.assertFalse(doc.reload().carddav_href)
+		self.assertEqual(self.pull()["created"], 0)
+		self.assertIn(self.href, FakeServer.cards)
+
+	def test_incomplete_move(self):
+		doc = self.start(HOME)
+		self.edit("99 Example Road", "")
+		self.assertRaises(frappe.ValidationError, self.decide, "Record move")
+		self.assertFalse(frappe.db.get_value("Address", doc.address, "disabled"))
+
+	def test_address_version_changed(self):
+		doc = self.start(HOME)
+		self.edit("99 Example Road", "100 Example Road")
+		frappe.db.set_value("Address", doc.address, "address_title", "Locally updated")
+		self.assertEqual(self.decide("Record move"), "refresh")
+		self.assertFalse(frappe.db.get_value("Address", doc.address, "disabled"))
+
+	def test_retry_skips_held_before_limit(self):
+		first = self.start("TITLE:Old")
+		self.edit("TITLE:Old", "TITLE:New")
+		second = self.contact_at_after_pull(self.card("Other", "Ready"))
+		for d in (first, second):
+			frappe.db.set_value("Contact", d.name, "carddav_synced_at", None)
+		with patch.object(push, "MAX_PENDING_PUSHES", 1):
+			self.assertEqual(push.pending_contacts(self.account, self.owner), [second.name])
+
+	def contact_at_after_pull(self, href):
+		self.pull()
+		return self.contact_at(href)
+
+	def test_user_linked(self):
+		doc = self.start("EMAIL:personal@example.test")
+		frappe.db.set_value("Contact", doc.name, "user", self.owner)
+		self.edit("personal@example.test", "replacement@example.test")
+		self.assertTrue(policy.pending(self.account))
+		self.assertEqual(doc.reload().email_id, "personal@example.test")
+
+	def test_user_match(self):
+		doc = self.start("EMAIL:ordinary@example.test")
+		self.edit("ordinary@example.test", self.owner)
+		self.assertTrue(policy.pending(self.account))
+		self.assertFalse(doc.reload().user)
+
+	def test_photo_hash(self):
+		from davsync.carddav import pull, vcard
+
+		card = vcard.Card(photo=b"synthetic")
+		self.assertEqual(policy.values(card)["photo"], pull.get_content_hash(card.photo))
+
+	def test_user_comment_email(self):
+		self.card("New", "Person", f"EMAIL:{self.owner} (Work)")
+		self.assertEqual(self.pull()["created"], 0)
+		self.assertEqual(self.row().reason, "Possible duplicate")
+
+	def test_duplicate_candidate_can_retry_if_linked(self):
+		doc = self.start("EMAIL:linked@example.test")
+		self.card("Other", "Person", "EMAIL:linked@example.test")
+		self.pull()
+		self.assertEqual(self.row().reason, "Possible duplicate")
+		frappe.db.set_value("Contact", doc.name, "carddav_synced_at", None)
+		self.assertIn(doc.name, push.pending_contacts(self.account, self.owner))
+
+	def test_archived_disappears_full(self):
+		self.check_disappears(True)
+
+	def test_archived_disappears_incremental(self):
+		self.check_disappears(False)
+
+	def check_disappears(self, full):
+		doc = self.start("TITLE:Old")
+		frappe.db.set_value("Contact", doc.name, "archived", 1)
+		self.edit("TITLE:Old", "TITLE:New")
+		row = self.row()
+		del FakeServer.cards[self.href]
+		FakeServer.full = full
+		FakeServer.deleted = [] if full else [self.href]
+		self.pull()
+		self.assertEqual(row.reload().status, "Withdrawn")
+		self.assertTrue(doc.reload().archived)
+
+	def test_multiple_emails_in_one_value(self):
+		doc = self.start("EMAIL:start@example.test")
+		self.edit("start@example.test", "a@example.test,b@example.test")
+		self.assertTrue(policy.pending(self.account))
+		self.assertEqual(doc.reload().email_id, "start@example.test")
+		self.assertRaises(frappe.ValidationError, self.decide, "Accept")
+		self.decide("Keep Frappe")

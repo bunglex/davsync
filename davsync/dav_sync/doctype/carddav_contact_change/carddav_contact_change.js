@@ -2,6 +2,7 @@ frappe.ui.form.on("CardDAV Contact Change", {
 	refresh(frm) {
 		if (frm.doc.status !== "Pending" || !frappe.user.has_role("System Manager")) return;
 		const choices = {
+			"Inactive contact": ["Restore and review", "Keep inactive"],
 			"Possible duplicate": ["Create separately", "Ignore"],
 			"Remote deletion": ["Keep locally", "Archive"],
 		};
@@ -23,7 +24,9 @@ frappe.ui.form.on("CardDAV Contact Change", {
 						freeze: true,
 					});
 					await frm.reload_doc();
-					if (result.message === "refresh") {
+					if (result.message === "restored") {
+						frappe.show_alert(__("Contact restored. Review the proposed changes before synchronising."));
+					} else if (result.message === "refresh") {
 						frappe.msgprint(__("Local details changed. Check the refreshed values before deciding."));
 					}
 				});

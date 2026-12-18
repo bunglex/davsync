@@ -2,9 +2,12 @@
 
 import hashlib
 import json
+from dataclasses import replace
+from email.utils import getaddresses
 
 import frappe
 from frappe import _
+from frappe.core.doctype.file.utils import get_content_hash
 from frappe.utils import cstr, now_datetime
 
 from davsync.carddav import vcard
@@ -53,7 +56,7 @@ def values(card):
 		"phones": sorted(card.phones),
 		"addresses": sorted(card.addresses, key=vcard.address_key),
 		"notes": card.note,
-		"photo": hashlib.sha256(card.photo).hexdigest() if card.photo else None,
+		"photo": get_content_hash(card.photo) if card.photo else None,
 	}
 
 
@@ -68,18 +71,67 @@ def local_values(doc):
 	return local
 
 
+def address_versions(name):
+	# Lock linked address rows before comparing the proposal and keep locks until commit.
+	linked = frappe.db.get_values(
+		"Dynamic Link",
+		filters=dict(parenttype="Address", link_doctype="Contact", link_name=name),
+		fieldname="parent",
+		pluck=True,
+		for_update=True,
+	)
+	if not linked:
+		return []
+	return frappe.db.get_values(
+		"Address",
+		filters={"name": ["in", linked]},
+		as_dict=True,
+		fieldname=[
+			"name",
+			"modified",
+			"disabled",
+			"address_type",
+			"is_primary_address",
+			"is_shipping_address",
+			"address_line1",
+			"address_line2",
+			"city",
+			"state",
+			"country",
+			"pincode",
+			"carddav_type",
+		],
+		order_by="name",
+		for_update=True,
+	)
+
+
 def snapshot(doc):
 	if not doc:
 		return ""
 	return digest(
 		json.dumps(
-			[doc.modified, doc.address, doc.carddav_etag, local_values(doc)], sort_keys=True, default=str
+			[
+				doc.modified,
+				doc.address,
+				doc.carddav_etag,
+				doc.archived,
+				doc.exclude_from_address_book,
+				doc.user,
+				address_versions(doc.name),
+				local_values(doc),
+			],
+			sort_keys=True,
+			default=str,
 		)
 	)
 
 
 def queue(account, href, uid, reason, changes, doc=None, card=None, etag=None):
 	# Account operation lock serialises pulls, pushes and decisions for this address book.
+	if doc and reason in ("Conflict", "Update") and (doc.archived or doc.exclude_from_address_book):
+		reason = "Inactive contact"
+		changes = dict(archived=doc.archived, excluded=doc.exclude_from_address_book, proposed=changes)
 	key = dict(account=account, remote_uid=uid)
 	existing = pending(**key)
 	row = frappe.get_doc(REVIEW, existing) if existing else frappe.new_doc(REVIEW)
@@ -100,31 +152,56 @@ def queue(account, href, uid, reason, changes, doc=None, card=None, etag=None):
 	row.save(ignore_permissions=True)
 
 
+def canonical_email(raw):
+	raw = cstr(raw).strip().lower()
+	addresses = getaddresses([raw])
+	if len(addresses) != 1 or "\n" in raw or "\r" in raw:
+		return ""
+	return frappe.utils.validate_email_address(raw)
+
+
+def email_card(card, *, strict=False):
+	emails = [(canonical_email(raw), label) for raw, label in card.emails]
+	if strict and any(not address for address, _label in emails):
+		frappe.throw(_("Use a single valid email address per entry in the address book."))
+	return replace(card, emails=emails)
+
+
 def candidates(account, card, link):
 	from davsync.carddav import pull
 
 	owner = frappe.db.get_value(ACCOUNT, account, "owner_user")
 	matches = {
 		name
-		for name in pull.contacts_by_email(card)
+		for name in pull.contacts_by_email(email_card(card))
 		if pull.is_reachable(frappe.db.get_value("Contact", name, ["owner"], as_dict=True), name, owner)
 	}
 	matches.update(pull.name_candidates(card, link))
 	return sorted(matches)
 
 
+def user_match(card):
+	emails = {email for email, _label in email_card(card).emails if email}
+	return bool(emails and frappe.db.exists("User", {"email": ["in", list(emails)]}))
+
+
 def possible_duplicate(account, href, etag, card, link):
 	if frappe.db.exists(REVIEW, dict(account=account, remote_uid=card.uid, status="Ignored")):
 		return True
 	matches = candidates(account, card, link)
-	if not matches and not pending(account, remote_uid=card.uid):
+	if (
+		not matches
+		and all(canonical_email(e) for e, _label in card.emails)
+		and not user_match(card)
+		and not pending(account, remote_uid=card.uid)
+	):
 		return False
 	queue(
 		account,
 		href,
 		card.uid,
 		"Possible duplicate",
-		dict(candidates=matches, incoming=values(card)),
+		dict(candidates=matches, matches_user=user_match(card), incoming=values(card)),
 		card=card,
 		etag=etag,
 	)
@@ -156,6 +233,11 @@ def incoming(account, name, href, etag, card):
 	doc = frappe.get_doc("Contact", name, for_update=True)
 	if doc.carddav_account != account or doc.carddav_uid != card.uid:
 		frappe.throw(_("Contact identity changed during sync."))
+	# Duplicate UID checks in apply_card have confirmed the old resource is gone.
+	# Follow its location immediately, retaining the accepted raw card and ETag.
+	if doc.carddav_href != href:
+		frappe.db.set_value("Contact", name, "carddav_href", href, update_modified=False)
+		doc.carddav_href = href
 	base = values(vcard.plain_card(vcard.parse(doc.carddav_raw))) if doc.carddav_raw else {}
 	remote = values(card)
 	local = local_values(doc)
@@ -163,20 +245,30 @@ def incoming(account, name, href, etag, card):
 	conflicts = {k for k in changed if local[k] != base.get(k) and local[k] != remote[k]}
 	config = frappe.db.get_value(ACCOUNT, account, ["auto_" + k for k in GROUPS], as_dict=True)
 	review = {k for k in changed if not config.get("auto_" + k) or not remote[k]}
-	for group in ("emails", "phones"):
-		if group in changed and len(remote[group]) < len(base.get(group, [])):
-			review.add(group)
-	if "emails" in changed and any(
-		not frappe.utils.validate_email_address(email) for email, _label in card.emails
+	if "emails" in changed:
+		emails = [canonical_email(e) for e, _label in card.emails]
+		if (
+			doc.user
+			or user_match(card)
+			or not all(emails)
+			or len(set(emails)) != len(emails)
+			or len(emails) < len(base.get("emails", []))
+		):
+			review.add("emails")
+	if "phones" in changed:
+		phones = [pull.normalized_phone(number) for number, _label in card.phones]
+		if not all(phones) or len(set(phones)) != len(phones) or len(phones) < len(base.get("phones", [])):
+			review.add("phones")
+	if "addresses" in changed and (
+		doc.address
+		or local["addresses"]
+		or len(card.addresses) != 1
+		or not complete_address(card.addresses[0])
 	):
-		review.add("emails")
-	if "phones" in changed and any(not pull.normalized_phone(number) for number, _label in card.phones):
-		review.add("phones")
-	if "addresses" in changed and (doc.address or local["addresses"] or len(card.addresses) != 1):
 		review.add("addresses")
 	if "org" in changed and get_adapter().link_doctype:
 		review.add("org")
-	if "emails" in changed and any(n != name for n in pull.contacts_by_email(card)):
+	if "emails" in changed and any(n != name for n in pull.contacts_by_email(email_card(card))):
 		review.add("emails")
 	if "names" in changed and (
 		not (card.given or card.family)
@@ -225,7 +317,7 @@ def apply(doc, card, href, etag, groups, action):
 	if "notes" in groups:
 		doc.notes = card.note or None
 	if "emails" in groups:
-		pull.set_emails(doc, card.emails, True)
+		pull.set_emails(doc, email_card(card, strict=True).emails, True)
 	if "phones" in groups:
 		pull.set_phones(doc, card.phones, True)
 	if "addresses" in groups:
@@ -248,6 +340,13 @@ def apply(doc, card, href, etag, groups, action):
 		push.enqueue_push(doc.name)
 
 
+def complete_address(addr):
+	from davsync.carddav import pull
+
+	fields = pull.address_fields(addr)
+	return all(fields.get(key) for key in ("address_line1", "city", "country"))
+
+
 def change_address(doc, card, action):
 	from davsync.carddav import pull
 
@@ -256,16 +355,27 @@ def change_address(doc, card, action):
 		frappe.throw(_("Reconcile these addresses manually in Frappe, then choose Keep Frappe."))
 	addr = card.addresses[0]
 	fields = pull.address_fields(addr)
-	if not pull.has_content(fields):
-		frappe.throw(_("This address has no usable details."))
+	if not complete_address(addr):
+		frappe.throw(_("Enter a street, city and country in Frappe before replacing this address."))
 	label = cstr(addr.get("type"))
 	if rows and action != "Add address":
 		old = frappe.get_doc("Address", rows[0], for_update=True)
 		old.check_permission("write")
 		if old.address_type not in ("Personal", "Other") or old.is_primary_address or old.is_shipping_address:
 			frappe.throw(_("Manage billing, shipping and business addresses directly in Frappe."))
-		if not pull.only_linked_to(old.name, "Contact", doc.name) or frappe.db.exists(
-			"Contact", {"address": old.name, "name": ["!=", doc.name]}
+		links = frappe.db.get_values(
+			"Dynamic Link",
+			filters=dict(parenttype="Address", parent=old.name),
+			as_dict=True,
+			fieldname=["link_doctype", "link_name"],
+			for_update=True,
+		)
+		if (
+			not links
+			or any((link.link_doctype, link.link_name) != ("Contact", doc.name) for link in links)
+			or frappe.db.get_value(
+				"Contact", {"address": old.name, "name": ["!=", doc.name]}, "name", for_update=True
+			)
 		):
 			frappe.throw(_("This address is shared. Resolve the links in Frappe first."))
 		if action == "Correct address":
@@ -293,7 +403,7 @@ def missing(account, href, names):
 		doc = frappe.get_doc("Contact", name)
 		queue(account, href, doc.carddav_uid, "Remote deletion", {"frappe": local_values(doc)}, doc)
 	if not names:
-		key = pending(account, resource=href, reason="Possible duplicate")
+		key = pending(account, resource=href, reason=["in", ["Possible duplicate", "Inactive contact"]])
 		if key:
 			frappe.db.set_value(REVIEW, key, "status", "Withdrawn")
 	return 0
@@ -368,9 +478,22 @@ def decide(change: str, action: str, revision: str):
 			card.uid = card.uid or row.resource
 			if card.uid != row.remote_uid or etag != row.etag or digest(card.raw) != row.remote_hash:
 				frappe.throw(_("Remote contact changed. Run sync again and reload this review."))
-			if row.reason == "Possible duplicate":
+			if row.reason == "Inactive contact":
+				if action == "Keep inactive":
+					push.store(doc, dict.fromkeys(push.UNLINK_FIELDS))
+					status = "Ignored"
+				elif action == "Restore and review":
+					push.store(doc, dict(archived=0, exclude_from_address_book=0))
+					queue(account, row.resource, card.uid, "Update", difference(doc, card), doc, card, etag)
+					return "restored"
+				else:
+					frappe.throw(_("Choose whether to restore this contact first."))
+			elif row.reason == "Possible duplicate":
 				link = get_adapter().contact_link(card)
-				if candidates(account, card, link) != json.loads(row.changes)["candidates"]:
+				proposal = json.loads(row.changes)
+				if candidates(account, card, link) != proposal["candidates"] or user_match(
+					card
+				) != proposal.get("matches_user", False):
 					possible_duplicate(account, row.resource, etag, card, link)
 					return "refresh"
 				if action == "Ignore":
