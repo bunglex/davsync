@@ -52,6 +52,9 @@ def comparable_addresses(addresses):
 	# Keep unknown values distinct from omissions. Do not mutate the accepted vCard.
 	result = []
 	for address in addresses:
+		# Providers can clear a slot by sending an empty ADR instead of dropping it.
+		if not any(cstr(address.get(key)).strip() for key in vcard.ADR_KEYS):
+			continue
 		raw = cstr(address.get("country")).strip()
 		result.append({**address, "country": pull.country_for(raw) or raw})
 	return sorted(result, key=vcard.address_key)
@@ -234,6 +237,14 @@ def select_single(name):
 		frappe.db.set_value("Contact", name, "address", rows[0], update_modified=False)
 
 
+def changed_groups(base, remote, local):
+	changed = {k for k, v in remote.items() if v != base.get(k)}
+	# Two independent edits can already agree. Never add a second copy for that case.
+	if local["addresses"] == remote["addresses"]:
+		changed.discard("addresses")
+	return changed
+
+
 def incoming(account, name, href, etag, card):
 	from davsync.carddav import pull
 
@@ -248,7 +259,7 @@ def incoming(account, name, href, etag, card):
 	base = values(vcard.plain_card(vcard.parse(doc.carddav_raw))) if doc.carddav_raw else {}
 	remote = values(card)
 	local = local_values(doc)
-	changed = {k for k, v in remote.items() if v != base.get(k)}
+	changed = changed_groups(base, remote, local)
 	conflicts = {k for k in changed if local[k] != base.get(k) and local[k] != remote[k]}
 	config = frappe.db.get_value(ACCOUNT, account, ["auto_" + k for k in GROUPS], as_dict=True)
 	review = {k for k in changed if not config.get("auto_" + k) or not remote[k]}
@@ -300,13 +311,15 @@ def incoming(account, name, href, etag, card):
 	return name, "updated"
 
 
-def apply(doc, card, href, etag, groups, action):
+def apply(doc, card, href, etag, groups, action, review=None, items=None):
 	from davsync.carddav import pull, push
 
 	# Only change the groups edited remotely. Preserve unrelated local edits for a later push.
 	local = local_values(doc)
 	base = values(vcard.plain_card(vcard.parse(doc.carddav_raw))) if doc.carddav_raw else {}
-	outgoing = any(local[k] != base.get(k) for k in GROUPS if k not in groups)
+	outgoing = any(local[k] != base.get(k) for k in GROUPS if k not in groups and k != "addresses")
+	if "addresses" not in groups:
+		outgoing = outgoing or local["addresses"] != comparable_addresses(card.addresses)
 	if "names" in groups:
 		doc.first_name = card.given or ("" if card.family else pull.fallback_name(card))
 		doc.last_name = card.family
@@ -327,12 +340,42 @@ def apply(doc, card, href, etag, groups, action):
 		pull.set_emails(doc, email_card(card, strict=True).emails, True)
 	if "phones" in groups:
 		pull.set_phones(doc, card.phones, True)
-	move = change_address(doc, card, action) if "addresses" in groups else None
+	if "addresses" in groups:
+		if review is not None:
+			from davsync.carddav import address_review
+
+			address_review.apply(doc, review, items)
+		else:
+			# Only the explicit opt-in for a complete first address can reach this path.
+			if (
+				doc.address
+				or active_addresses(doc.name)
+				or len(card.addresses) != 1
+				or not complete_address(card.addresses[0])
+			):
+				frappe.throw(_("Review the address changes first."))
+			addr = card.addresses[0]
+			doc.address = pull.insert_address(
+				"Contact",
+				doc.name,
+				doc.full_name or doc.name,
+				pull.address_fields(addr),
+				cstr(addr.get("type")),
+			).name
 	if groups:
 		doc.save(ignore_permissions=True)
 	if "photo" in groups:
 		pull.set_photo(doc, card, True)
-	outgoing = outgoing or action in ("Keep Frappe", "Add address")
+	if review is not None and items is not None:
+		# Mark history before reading the final set. All writes share the approval transaction.
+		review.status = "Resolved"
+		review.reviewer = frappe.session.user
+		review.decision = review.decision or action
+		review.save(ignore_permissions=True)
+		outgoing = outgoing or comparable_addresses(push.addresses(doc, card)) != comparable_addresses(
+			card.addresses
+		)
+	outgoing = outgoing or action == "Keep Frappe"
 	push.store(
 		doc,
 		dict(
@@ -344,7 +387,6 @@ def apply(doc, card, href, etag, groups, action):
 	)
 	if outgoing and push.can_push(doc.carddav_account):
 		push.enqueue_push(doc.name)
-	return move
 
 
 def complete_address(addr):
@@ -352,56 +394,6 @@ def complete_address(addr):
 
 	fields = pull.address_fields(addr)
 	return all(fields.get(key) for key in ("address_line1", "city", "country"))
-
-
-def change_address(doc, card, action):
-	from davsync.carddav import pull
-
-	rows = active_addresses(doc.name)
-	if len(card.addresses) != 1 or (doc.address and doc.address not in rows):
-		frappe.throw(_("Reconcile these addresses manually in Frappe, then choose Keep Frappe."))
-	addr = card.addresses[0]
-	fields = pull.address_fields(addr)
-	if not complete_address(addr):
-		frappe.throw(_("Enter a street, city and country in Frappe before replacing this address."))
-	label = cstr(addr.get("type"))
-	if action in ("Correct address", "Record move"):
-		if len(rows) != 1:
-			frappe.throw(_("Select a single active address to replace in Frappe."))
-		old = frappe.get_doc("Address", rows[0], for_update=True)
-		old.check_permission("write")
-		link, protected = address_usage.inspect_links(
-			old.name, "Contact", doc.name, moving=action == "Record move"
-		)
-		if not link or old.disabled:
-			frappe.throw(_("The address links have changed. Reconcile them in Frappe first."))
-		protected = protected or address_usage.reserved(old)
-		if action == "Correct address":
-			if protected:
-				frappe.throw(_("This address is shared, historical or reserved. Manage it in Frappe."))
-			old.update(fields)
-			old.carddav_type = label
-			old.save(ignore_permissions=True)
-			doc.address = old.name
-			return
-	elif rows and action != "Add address":
-		frappe.throw(_("Choose correction, move or additional address."))
-
-	# A different flat can have the same street, town and postcode. Do not use the
-	# legacy importer's coarse match to update or reuse an existing location.
-	for name in rows:
-		existing = frappe.db.get_value("Address", name, list(fields), as_dict=True, for_update=True)
-		if all(cstr(existing[k]).strip().casefold() == cstr(v).strip().casefold() for k, v in fields.items()):
-			frappe.throw(_("This contact already has that address. Reconcile it in Frappe first."))
-	new = pull.insert_address("Contact", doc.name, doc.full_name or doc.name, fields, label)
-	if not rows or action == "Record move":
-		doc.address = new.name
-	if action == "Record move":
-		if not protected:
-			frappe.db.set_value("Address", old.name, "disabled", 1)
-		return dict(
-			moved_contact=doc.name, previous_address=old.name, new_address=new.name, previous_link=link
-		)
 
 
 def missing(account, href, names):
@@ -419,11 +411,34 @@ def difference(doc, card):
 	base = values(vcard.plain_card(vcard.parse(doc.carddav_raw))) if doc.carddav_raw else {}
 	remote = values(vcard.plain_card(card))
 	local = local_values(doc)
-	return {k: dict(frappe=local[k], incoming=v) for k, v in remote.items() if v != base.get(k)}
+	return {k: dict(frappe=local[k], incoming=remote[k]) for k in sorted(changed_groups(base, remote, local))}
 
 
 @frappe.whitelist(methods=["POST"])
-def decide(change: str, action: str, revision: str):
+def address_options(change: str, revision: str):
+	"""Build choices from server records, including reviews saved before per-address decisions."""
+	from davsync.carddav import address_review
+
+	frappe.only_for("System Manager")
+	row = frappe.get_doc(REVIEW, change)
+	row.check_permission("read")
+	if row.status != "Pending" or row.reason not in ("Conflict", "Update") or str(row.modified) != revision:
+		frappe.throw(_("The review has changed. Reload before deciding."))
+	frappe.get_doc(ACCOUNT, row.account).check_permission("write")
+	doc = frappe.get_doc("Contact", row.contact_name)
+	doc.check_permission("write")
+	if doc.carddav_account != row.account or doc.carddav_uid != row.remote_uid:
+		frappe.throw(_("The contact link has changed. Run sync again."))
+	if row.snapshot != snapshot(doc):
+		return {"stale": True}
+	proposal = json.loads(row.changes).get("addresses")
+	if not proposal:
+		frappe.throw(_("There are no address changes to review."))
+	return {"items": address_review.plan(doc, proposal["incoming"])}
+
+
+@frappe.whitelist(methods=["POST"])
+def decide(change: str, action: str, revision: str, address_choices: str | None = None):
 	"""Resolve one reviewed version, with no network writes inside the approval transaction."""
 	from davsync.carddav import pull, push, write_intent
 
@@ -460,7 +475,6 @@ def decide(change: str, action: str, revision: str):
 				)
 			return "refresh"
 	status = "Resolved"
-	move = None
 	with pull.pull_flags(False):
 		if row.reason == "Remote deletion":
 			if action not in ("Keep locally", "Archive"):
@@ -526,14 +540,17 @@ def decide(change: str, action: str, revision: str):
 					queue(account, row.resource, card.uid, row.reason, diff, doc, card, etag)
 					return "refresh"
 				groups = set(diff)
-				options = {"Keep Frappe", "Accept"}
-				if "addresses" in groups:
-					options.update(("Correct address", "Record move", "Add address"))
-				if action not in options:
-					frappe.throw(_("Invalid change decision."))
 				if action == "Keep Frappe":
 					groups.clear()
-				move = apply(doc, card, row.resource, etag, groups, action)
+				elif "addresses" in groups:
+					from davsync.carddav import address_review
+
+					items = address_review.decisions(doc, current, action, address_choices)
+					apply(doc, card, row.resource, etag, groups, action, row, items)
+					return status
+				elif action != "Accept":
+					frappe.throw(_("Invalid change decision."))
+				apply(doc, card, row.resource, etag, groups, action)
 	frappe.db.set_value(
 		REVIEW,
 		row.name,
@@ -542,7 +559,6 @@ def decide(change: str, action: str, revision: str):
 			decision=action,
 			reviewer=frappe.session.user,
 			contact_name=row.contact_name,
-			**(move or {}),
 		),
 	)
 	return status

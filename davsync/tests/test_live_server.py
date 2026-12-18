@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from unittest.mock import patch
@@ -146,6 +147,49 @@ class TestLiveServer(IntegrationTestCase):
 		)
 		self.assertFalse(pull.pull(self.account)["failed"])
 		self.assertFalse(policy.pending(self.account))
+
+	def test_multiple_address_review_without_remote_writes(self):
+		from davsync.carddav import policy
+		from davsync.tests.test_contacts import vcf
+		from davsync.tests.test_multi_address import HOME, OTHER, WORK
+
+		frappe.db.set_value(policy.ACCOUNT, self.account, dict(frappe_authoritative=1, push_enabled=0))
+		uid = f"multiple-{tag()}"
+		url = f"{self.book}{uid}.vcf"
+
+		def receive(*fields):
+			self.http.put(
+				url,
+				data=vcf(uid, "Multiple", "Demo", *fields),
+				headers={"Content-Type": "text/vcard"},
+			).raise_for_status()
+			self.assertFalse(pull.pull(self.account)["failed"])
+
+		receive(HOME)
+		doc = frappe.get_doc("Contact", dict(carddav_account=self.account, carddav_uid=uid))
+		home = doc.address
+		receive(WORK, HOME)
+		row = frappe.get_doc(policy.REVIEW, policy.pending(self.account))
+		self.assertEqual(policy.decide(row.name, "Add address", str(row.modified)), "Resolved")
+		self.assertEqual(doc.reload().address, home)
+		receive(OTHER, HOME.replace("30 Test", "32 Test"))
+		before = self.http.get(url).content
+		row = frappe.get_doc(policy.REVIEW, policy.pending(self.account))
+		items = policy.address_options(row.name, str(row.modified))["items"]
+		actions = {"home": "Record move", "work": "Remove address", "other": "Add address"}
+		choices = {item["key"]: actions[item["slot"]] for item in items}
+		self.assertEqual(len(choices), 3)
+		self.assertEqual(
+			policy.decide(row.name, "Review addresses", str(row.modified), json.dumps(choices)), "Resolved"
+		)
+		self.assertNotEqual(doc.reload().address, home)
+		self.assertEqual(
+			{a["street"] for a in push.card_from_contact(doc).addresses}, {"32 Test Road", "70 Other Road"}
+		)
+		self.assertFalse(pull.pull(self.account)["failed"])
+		self.assertFalse(policy.pending(self.account))
+		self.assertEqual(self.http.get(url).content, before)
+		self.assertFalse(frappe.db.get_value(policy.ACCOUNT, self.account, "push_enabled"))
 
 	def test_renamed_card_with_pending_change(self):
 		from davsync.carddav import policy

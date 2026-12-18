@@ -144,6 +144,8 @@ def type_label(prop, props):
 	labels = []
 	for value in prop.param("TYPE"):
 		value = value.lower()
+		if prop.name == "ADR" and value == "business":
+			value = "work"
 		if value in KNOWN_TYPES and value not in labels:
 			labels.append(value)
 	return ",".join(labels)
@@ -182,7 +184,11 @@ def parse_phone(prop):
 
 def parse_address(prop, props):
 	parts = components(prop.value, 7)[2:]
-	return dict(zip(ADR_KEYS, parts, strict=True), type=type_label(prop, props))
+	label = type_label(prop, props)
+	# Do not mistake a vendor-specific address type for Outlook's untyped Other.
+	if label in ("", "pref") and any(t.lower() != "pref" for t in prop.param("TYPE")):
+		label = ",".join(t.lower() for t in prop.param("TYPE"))
+	return dict(zip(ADR_KEYS, parts, strict=True), type=label)
 
 
 def parse_photo(prop):

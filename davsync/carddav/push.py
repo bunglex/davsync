@@ -689,25 +689,34 @@ def addresses(doc, base):
 	base_remote = [(r, pull.address_fields(r)) for r in base.addresses]
 	remote = [r for r in base_remote if pull.has_content(r[1])]
 	result = []
+	matched = set()
 	for row in rows:
 		fields = crm_fields(row)
 		label = cstr(row.carddav_type) or ADDRESS_LABELS.get(row.address_type, "")
-		same = next((r for r in remote if r[1] == fields), None)
+		# Prefer the matching role when Home and Business share a physical location.
+		same = next((r for r in remote if r[1] == fields and r[0]["type"] == label), None)
+		if not same:
+			same = next((r for r in remote if r[1] == fields), None)
 		if same:
 			remote.remove(same)
+			matched.add(pull.location_key(fields))
 			result.append({**same[0], "type": label})
 			continue
-		keyed = next((r for r in remote if pull.address_key(r[1]) == pull.address_key(fields)), None)
+		same_role = [r for r in remote if r[0]["type"] == label]
+		keyed = next((r for r in same_role if pull.address_key(r[1]) == pull.address_key(fields)), None)
 		result.append(
 			{
 				"street": "\n".join(v for v in (fields["address_line1"], fields["address_line2"]) if v),
 				"city": fields["city"],
 				"region": fields["state"] or "",
 				"postcode": fields["pincode"] or "",
-				"country": country(row, keyed, base_remote),
+				"country": country(row, keyed, same_role),
 				"type": label,
 			}
 		)
+	# One stored location can represent more than one unchanged remote ADR. Retain
+	# those extra labels on unrelated pushes only while that location is active.
+	result.extend(raw for raw, fields in remote if pull.location_key(fields) in matched)
 	return result + [r[0] for r in base_remote if not pull.has_content(r[1])]
 
 

@@ -598,12 +598,25 @@ def address_key(fields):
 	return tuple(cstr(fields.get(k)).strip().lower() for k in ("address_line1", "city", "pincode"))
 
 
+def location_key(fields):
+	# Distinguish flats sharing a street and postcode. Ignore casing and extra spacing.
+	return tuple(
+		" ".join(cstr(fields.get(key)).casefold().split())
+		for key in ("address_line1", "address_line2", "city", "state", "pincode", "country")
+	)
+
+
+def address_type(label):
+	types = set(label.lower().split(",")) - {"pref", ""}
+	return ADDRESS_TYPES.get(types.pop(), "Other") if len(types) == 1 else "Other"
+
+
 def insert_address(doctype, name, title, fields, label):
 	return frappe.get_doc(
 		{
 			"doctype": "Address",
 			"address_title": title,
-			"address_type": ADDRESS_TYPES.get(label.split(",")[0], "Other"),
+			"address_type": address_type(label),
 			"carddav_type": label,
 			**fields,
 			# None lets Frappe fill a user default even for an unrecognised country.
@@ -620,13 +633,15 @@ def sync_addresses(doctype, name, title, addresses, authoritative):
 		filters={"name": ("in", linked or [""]), "disabled": 0},
 		fields=["name", "address_line1", "city", "pincode", *UPDATED_ADDRESS_FIELDS],
 	)
-	keys = {address_key(row): row for row in existing}
+	# A new/adopted card may carry several distinct flats at the same building.
+	key_for = address_key if authoritative else location_key
+	keys = {key_for(row): row for row in existing}
 	wanted = set()
 	for address in addresses:
 		fields = address_fields(address)
 		if not has_content(fields):
 			continue
-		key = address_key(fields)
+		key = key_for(fields)
 		wanted.add(key)
 		label = cstr(address.get("type"))
 		if key in keys:

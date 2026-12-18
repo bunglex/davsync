@@ -53,9 +53,11 @@ frappe.ui.form.on("CardDAV Account", {
 	refresh(frm) {
 		if (frm.is_new() || !frappe.user.has_role("System Manager")) return;
 		if (frm.doc.frappe_authoritative) {
-			frm.add_custom_button(__("Review contact changes"), () =>
-				frappe.set_route("List", "CardDAV Contact Change", { account: frm.doc.name, status: "Pending" })
-			);
+			frm.add_custom_button(__("Review contact changes"), () => {
+				// Use a Desk path with its module shell. Keep account names out of the path.
+				frappe.route_options = { account: frm.doc.name, status: "Pending" };
+				return frappe.set_route("dav-sync/carddav-contact-change");
+			});
 		}
 		actions().forEach((action) =>
 			frm.add_custom_button(

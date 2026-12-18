@@ -23,7 +23,11 @@ def former_links(links, *, lock=False):
 		return set()
 	moves = frappe.db.get_values(
 		REVIEW,
-		{"previous_link": ["in", list(contacts)], "status": "Resolved", "decision": "Record move"},
+		{
+			"previous_link": ["in", list(contacts)],
+			"status": "Resolved",
+			"decision": ["in", ["Record move", "Remove address"]],
+		},
 		["previous_link", "previous_address", "moved_contact"],
 		as_dict=True,
 		for_update=lock,

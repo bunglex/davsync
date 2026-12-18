@@ -33,8 +33,10 @@ A card moved within the same address book retains its identity by UID. If a batc
 only some of the requested cards, DAVSync holds the sync token and retries the batch.
 An outstanding review does not consume a place in the scheduled push batch.
 
-Open **Review contact changes** on the account. A mixed proposal stays together. Accepting
-an address decision also accepts the other proposed fields. If only some fields are suitable,
+Open **Review contact changes** on the account. It opens the CardDAV Contact Change
+list in the DAV Sync module with the account and Pending filters. Address decisions can
+differ within a proposal. Applying them also accepts other proposed contact fields.
+If those other changes are unsuitable,
 edit the Contact directly, then choose **Keep Frappe** after reviewing the refreshed values.
 A change to the remote version requires another sync. Pending proposals block normal outgoing
 writes for that contact. The latest pending proposal replaces the previous one for the same
@@ -46,7 +48,8 @@ Restrict System Manager access and protect backups accordingly.
 | Accept | Apply the proposed field groups. |
 | Keep Frappe | Retain local fields and schedule the normal outgoing sync if push is enabled. The existing exporter preserves remote-only fields such as notes and photos. |
 | Correct address | Fix a private location in place and keep its ID. Shared or historical locations require manual review. |
-| Record move | Create and select a new Address. Preserve the old location and link. Disable it only when eligible and no longer in use. |
+| Record move | Create a new Address and switch the selection only if the old location was selected. Preserve the former location and link. |
+| Remove address | End this Contact’s current use of the location. Keep its history. Clear the selection if this was the selected Address. |
 | Add address | Keep all current addresses and the existing selection. Select the new one only for a first address. |
 | Keep locally | After a confirmed remote deletion, unlink and exclude the Contact from export. |
 | Archive | After a confirmed remote deletion, archive the Contact in Frappe. |
@@ -55,11 +58,51 @@ Restrict System Manager access and protect backups accordingly.
 | Create separately | Import a potential duplicate as a distinct Contact. |
 | Ignore | Skip that UID on subsequent imports for this account. |
 
+### Reviewing Home, Business and Other together
+
+DAVSync compares each address type on the last accepted card, the current Contact
+and the incoming card. Home uses HOME, Business uses WORK and Other uses OTHER or
+an untyped ADR. PREF does not identify a separate location. Reordering the entries
+does not imply a move. For a new Contact with multiple locations, select the desired
+correspondence address in Frappe. No order of preference is inferred.
+
+For one change, use the action buttons directly. For example, when Home stays at
+30 Test Road and Business at 50 Business Road is new, choose **Add address**.
+Home keeps its ID and selection. Business is added once.
+
+For several changes, open **Review addresses**. Choose one action per changed type.
+You can correct Home, record a move for Business and remove Other together. The
+dialog leaves each choice blank until you decide. Unchanged locations stay untouched.
+Use **Keep Frappe** within the dialog for just that address type. The form's separate
+**Keep Frappe** button keeps the entire local proposal. A kept local difference can
+be sent later if push is enabled. Applying a review never writes to the DAV server.
+
+A missing or empty ADR for an existing location requires an explicit removal decision.
+A changed address can represent a correction, a move, or another place the person
+still uses. **Add address** in this case keeps both places, which can exceed a provider's
+capacity for one address per type. Check the provider before enabling export.
+
+Repeated types, relabelled locations, conflicting local edits, incomplete addresses
+and multiple possible targets can require manual reconciliation. A choice limited
+to **Keep Frappe** does not authorise an automatic replacement. Correct the source
+and sync again, or reconcile those addresses in Frappe before keeping local values.
+Matching uses the complete location, including the second address line. An identical
+location listed under multiple roles at first import is stored once. Its other labels
+are retained on unrelated outgoing changes. Changes to those roles can require review.
+
+The server recalculates the choices on approval, verifies account, Contact, revision,
+local snapshot, remote UID, ETag and card contents, and checks each affected location.
+It applies the entire set in one transaction. An invalid choice or protected correction
+stops the set. Refresh a stale review and check all choices again. A changed remote
+card requires a new pull. The resolved proposal stores the individual decisions.
+For a batch, look for additional resolved **Address history** records containing the
+original review ID and the typed links for each move or removal.
+
 ### Shared locations and move history
 
 Use **Record move** when a person has changed location. The original Address keeps its
 postal fields and all its Dynamic Links. The new Address links only to the moving Contact.
-The resolved review records the Contact, previous and new Address IDs, the original link
+The resolved history records the Contact, previous and any new Address IDs, the original link
 row, reviewer and decision time (last modification). Keep those reviews. Deleting one
 can make a former address appear current again. Frappe also checks these new Link fields
 during renames and deletions.
@@ -84,19 +127,23 @@ keeps the location enabled. Ordinary comments, views, notifications and audit lo
 do not establish occupancy. Unknown lookup errors stop approval. See
 [extending DAVSync](extending.md) for external or unconventional references.
 
-**Correct address** changes the location for every use of that ID. It is blocked for
-a shared address or a previous location in move history. Billing, shipping, preferred
-and business addresses always stay enabled on a reviewed move and cannot be corrected
-here. **Add address** never edits an existing location. A different flat on the same
-street and postcode can be added. An identical postal address with just a new label
-requires manual reconciliation.
+**Correct address** is blocked for shared and former locations, preferred addresses
+and billing or shipping addresses. An imported WORK address stored as Office can
+be corrected if private and unreserved. Office addresses stay enabled on a move
+or removal. A selected location with a missing backlink must be reconciled in Frappe.
+Outside the review policy, automatic import refuses a change that would overwrite
+a shared address or disable a shared or selected location.
 
-A move or correction needs one active linked Address and one incoming address. If there
-are multiple current locations, use **Add address** for a genuine addition. Reconcile
-ambiguous replacements, missing backlinks and stale selections in Frappe before using
-**Keep Frappe**. Outside the review policy, automatic import refuses a change that
-would overwrite a shared address or disable a shared or selected location. The card
-remains unsynchronised for manual reconciliation.
+### Upgrading from e56305c
+
+This update uses the existing history fields. It introduces no schema change, data
+patch, reimport or automatic repair. Back up the site, pause sync, deploy the complete
+revision, refresh the Desk scripts and site cache, restart web and worker processes
+and reload the browser. Preserve the existing sync settings. Test first with outbound
+contact sync disabled. Keep the original pending reviews. The form requests current
+choices from their saved proposals when opened. Earlier code does not recognise
+removal history, so keep sync paused during any rollback and restore matching data
+and code together.
 
 ### Upgrading from a6a4865
 
@@ -175,3 +222,17 @@ Resolve pending proposals before switching off the policy. Switching off restore
 sync behaviour for future changes. It does not undo decisions. To revert the whole release,
 pause sync, preserve intervening edits and restore the matching application revision, site
 database and files together. Reconcile remote changes separately before restarting sync.
+
+### Regression checks
+
+Run the complete app suite against a disposable site with DAVSYNC_TEST_SERVER set
+to a disposable Radicale server. It exercises the single addition and a subsequent
+three-way set of decisions with outbound contact sync disabled. To run the JavaScript
+tests from the app directory with a sibling Frappe checkout, use the following command.
+
+```sh
+FRAPPE_ROUTER=../frappe/frappe/public/js/frappe/router.js node --test davsync/tests/test_review_ui.cjs
+```
+
+The router test loads the specified router with a synthetic Desk session, verifies
+the module URL, parses it as a list and checks both filters.
