@@ -4,6 +4,85 @@ Keep account push off during investigation. Never clear the contact's DAV fields
 delete a reservation, change a suffix by hand or try a creation PUT to repair an update.
 A provider can apply the change before returning an error.
 
+## Existing contact update holds
+
+Run the normal site migration before using this revision. MariaDB and an independent
+connection are required to persist the hold before a request leaves DavSync. Creation
+reservations stay in CardDAV Write Intent. Each existing-contact PUT now has a separate
+CardDAV Update Intent, including the original and canonical href, UID, account,
+precondition ETag and a digest of the complete proposed card. No copy of the photo or
+vCard is written into the hold. A unique key prevents a second outstanding attempt
+for the same Contact. The successful metadata transaction also removes the hold.
+An exception, worker exit or rollback leaves it visible to a new connection.
+
+**Stop when an update is outstanding.** Scheduled contact operations for that
+account, including pulls, stop until reconciliation. Backoff expiry cannot release
+a hold. Check the CardDAV Update Intent list as System Manager. Keep outbound push
+off. Inspect the individual link with the script below. For an enabled account,
+after confirming ownership and no outstanding review, an administrator can run
+the following from the bench, substituting the actual site, account and internal
+Contact name. This performs remote reads and can commit local metadata or a review.
+
+```bash
+bench --site example.local execute davsync.carddav.push.reconcile_update \
+  --kwargs '{"account":"Test Account","contact":"Synthetic Contact"}'
+```
+
+- `updated` requires matching identity, an exact listed member, changed ETag,
+  agreement between listing and GET, and the full proposed card matching both the
+  saved digest and current export. Line folding, ordering and REV are ignored.
+- `review` transfers a different verified revision to a pending Conflict on a
+  reviewed account in the same transaction. Inspect it before deciding. Keeping
+  local changes can schedule another write if push is enabled.
+- A missing, unchanged or ambiguous target, changed local proposal, identity
+  mismatch or unreviewable conflict retains the hold. Investigate independently.
+  There is no force release or timeout. A PUT may still be in flight even when
+  an immediate GET returns the old contents. Never delete the row to force retry.
+
+## DavMail Graph compatibility
+
+The original 7.1.0-4498 gateway and the [issue 611 correction](https://github.com/mguessan/davmail/issues/611)
+can resize and upload a picture or delete it when PHOTO is absent. A missing
+property can mean a failed photo read. Existing-contact PUTs to detected DavMail
+therefore stop before reservation unless that member GET advertises
+`X-DavSync-Update: preserve-photo-v1`. The matching header travels with the
+original If-Match. DavSync also rejects proposed photo changes and unexpected
+full-card read-back differences. Deliberate outbound photo editing is unsupported.
+
+For DavMail Graph, explicitly select **Require DavMail Graph update protection**
+before testing, so loss of the Server header also fails closed. Use a direct,
+trusted connection to one verified gateway. Do not use a proxy that strips headers,
+replays requests or mixes gateway versions. Do not change gateway versions during
+a write. Automatic detection uses the DavMail Server header or the capability.
+Unrelated CardDAV servers do not need the extension.
+
+The separate gateway development patch builds on 7.1.0-4498 plus #611.
+For guarded updates it suppresses photo operations, checks item ID and changeKey
+again, and sends one non-repeatable PATCH outside the throttling retry loop.
+The [v1.0](https://learn.microsoft.com/en-us/graph/api/contact-update?view=graph-rest-1.0)
+and [beta](https://learn.microsoft.com/en-us/graph/api/contact-update?view=graph-rest-beta)
+contact update references do not document conditional PATCH semantics. DavMail
+does not forward If-Match to Graph. Another client can still edit after the last
+check and before the PATCH. A successful read-back cannot detect an intervening
+edit that was overwritten. Keep account push disabled pending a separate decision.
+
+## Development record, 19 December 2026
+
+With #611, one conditional PUT for DavSync Address Test Two succeeded with HTTP
+200, changing only the intended Business street from 20 to 25 Sample Road.
+The original in-transaction compound assertion failed and the runner reported
+rollback. Subsequent guarded verification reported current metadata without a
+second write. The exact failed assertion and how convergence occurred remain
+unexplained. Treat the incident as resolved. No metadata repair or repeat PUT.
+
+For future separately approved acceptance, verify the matched gateway capability
+read-only first. Use a disposable Outlook contact with a known synthetic photo.
+Record a digest of its original full-resolution Graph photo bytes independently
+of the vCard. Use one conditional address correction in a quiet window. Verify
+byte-identical photo, notes, UID, href, changed listed ETag, full read-back,
+address history, committed metadata and no outstanding intents or reviews.
+Stop on uncertainty. Test stale edits separately on disposable data.
+
 ## What the 404 establishes
 
 At 3088b6d the existing-contact branch reached `client.put_card` only after GET
@@ -53,7 +132,7 @@ replace full-card verification. It never pushes, pulls, queues or resolves a rev
 | Only accepted card matches and ETag is unchanged | No visible correction on the server. Inspect DavMail logs and reproduce on the isolated provider before another controlled test. |
 | Unexpected extra address, changed version with different contents, missing target or neither matches | Keep push off. Check for concurrent edits, provider transformations or a move and use reviewed inbound sync. |
 
-A later inbound sync can already have advanced the accepted version. This snapshot
+For attempts predating durable update holds a later inbound sync may have advanced the accepted version. This snapshot
 alone cannot establish which gateway call failed.
 
 ## Update and recovery rules
@@ -73,7 +152,7 @@ alone cannot establish which gateway call failed.
 - Updates reuse the durable Contact UID, href, accepted raw data and ETag. After
   a local rollback a subsequent attempt can recognise the already-applied card
   without sending it again. An unverified result leaves the previous link intact.
-  A future job can start a fresh checked attempt if push is enabled. A 404 never
+  An outstanding update requires the reconciliation procedure above. A 404 never
   converts an update into a creation. Only creation uses CardDAV Write Intent.
   Pending or Uncertain creations continue to block account operations until reconciled.
 - Each changed linked contact now incurs an additional address-book listing. Check

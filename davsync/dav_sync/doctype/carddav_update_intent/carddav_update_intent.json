@@ -1,0 +1,83 @@
+{
+ "docstatus": 0,
+ "doctype": "DocType",
+ "engine": "InnoDB",
+ "module": "DAV Sync",
+ "custom": 0,
+ "name": "CardDAV Update Intent",
+ "autoname": "hash",
+ "description": "Unconfirmed existing contact PUT. Reconcile before resuming this account.",
+ "field_order": [
+  "account",
+  "contact_name",
+  "remote_uid",
+  "requested_href",
+  "linked_href",
+  "base_etag",
+  "proposal_hash"
+ ],
+ "fields": [
+  {
+   "fieldname": "account",
+   "fieldtype": "Link",
+   "label": "CardDAV Account",
+   "options": "CardDAV Account",
+   "reqd": 1,
+   "in_list_view": 1,
+   "search_index": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "contact_name",
+   "fieldtype": "Data",
+   "label": "Contact Identifier",
+   "reqd": 1,
+   "unique": 1,
+   "in_list_view": 1,
+   "read_only": 1
+  },
+  {
+   "fieldname": "remote_uid",
+   "label": "Remote UID",
+   "fieldtype": "Small Text",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "requested_href",
+   "label": "Resource URL",
+   "fieldtype": "Small Text",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "linked_href",
+   "label": "Original Contact URL",
+   "fieldtype": "Small Text",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "base_etag",
+   "label": "Precondition ETag",
+   "fieldtype": "Small Text",
+   "read_only": 1,
+   "reqd": 1
+  },
+  {
+   "fieldname": "proposal_hash",
+   "label": "Proposed card digest",
+   "fieldtype": "Small Text",
+   "read_only": 1,
+   "reqd": 1
+  }
+ ],
+ "permissions": [
+  {
+   "role": "System Manager",
+   "read": 1,
+   "report": 1
+  }
+ ],
+ "modified": "2026-12-19 20:10:00.000000"
+}

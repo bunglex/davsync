@@ -1,4 +1,4 @@
-"""Durable protection against ambiguous CardDAV creations."""
+"""Durable protection against ambiguous CardDAV writes."""
 
 import hashlib
 from contextlib import contextmanager
@@ -99,7 +99,7 @@ def complete(name):
 
 
 def has_unresolved(account):
-	"""Check for unfinished remote creations using a fresh transaction."""
+	"""Check for unfinished remote writes using a fresh transaction."""
 	with independent_database() as db:
 		rows = db.sql(
 			"""SELECT name FROM `tabCardDAV Write Intent`
@@ -108,7 +108,11 @@ def has_unresolved(account):
 			LIMIT 1""",
 			(account,),
 		)
-	return bool(rows)
+		if rows:
+			return True
+		return bool(
+			db.sql("SELECT name FROM `tabCardDAV Update Intent` WHERE account=%s LIMIT 1", (account,))
+		)
 
 
 @contextmanager
@@ -229,7 +233,7 @@ def account_operation(account):
 			try:
 				if has_unresolved(account):
 					raise CardDAVError(
-						"Account has an unresolved contact creation. "
+						"Account has an unresolved contact write. "
 						"Reconcile it before continuing synchronisation."
 					)
 				yield
@@ -237,3 +241,35 @@ def account_operation(account):
 			except Exception:
 				frappe.db.rollback()
 				raise
+
+
+def pending_update(contact):
+	"""Always check the durable state, even after local rollback or cache expiry."""
+	with independent_database() as db:
+		rows = db.sql(
+			"""SELECT account, contact_name, remote_uid, requested_href, linked_href, base_etag, proposal_hash
+			FROM `tabCardDAV Update Intent` WHERE name=%s""",
+			(intent_name(contact),),
+			as_dict=True,
+		)
+	return rows[0] if rows else None
+
+
+def reserve_update(account, contact, uid, href, linked_href, etag, digest):
+	"""A unique insert, never an upsert. A second sender must fail before PUT."""
+	with independent_database() as db:
+		db.sql(
+			"""INSERT INTO `tabCardDAV Update Intent`
+			(name, creation, modified, owner, modified_by, docstatus, idx,
+			account, contact_name, remote_uid, requested_href, linked_href, base_etag, proposal_hash)
+			VALUES (%s,NOW(),NOW(),'Administrator','Administrator',0,0,%s,%s,%s,%s,%s,%s,%s)""",
+			(intent_name(contact), account, contact, uid, href, linked_href, etag, digest),
+		)
+
+
+def finish_update(contact, digest):
+	"""Only remove the hold in the transaction accepting the verified card."""
+	frappe.db.sql(
+		"DELETE FROM `tabCardDAV Update Intent` WHERE name=%s AND proposal_hash=%s",
+		(intent_name(contact), digest),
+	)

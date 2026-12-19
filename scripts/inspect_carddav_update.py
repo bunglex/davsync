@@ -23,7 +23,9 @@ def inspect(account, contact, home=None, work=None):
 		filters={"account": account, "status": ["in", ["Pending", "Uncertain"]]},
 		fields=["contact_name", "status"],
 	)
-	print("Unresolved account intents =", len(intents))
+	updates = frappe.get_all("CardDAV Update Intent", filters={"account": account}, pluck="contact_name")
+	print("Unresolved account intents =", len(intents) + len(updates))
+	print("Unresolved update for this contact =", contact in updates)
 	print("Unresolved contact intents =", [row.status for row in intents if row.contact_name == contact])
 	if settings.push_enabled or not settings.enabled or not settings.address_book_url or intents:
 		raise SystemExit("STOP. Check the account and any unresolved creations before continuing.")
@@ -50,6 +52,9 @@ def inspect(account, contact, home=None, work=None):
 		remote = push.verified_card(text, doc.carddav_uid)
 		push.check_location(account, doc, href)
 		print("UID and listed ETag verified =", True)
+		print("DavMail detected or required =", client.davmail)
+		if client.davmail:
+			print("Photo protection advertised =", client.guarded_member == (client.member(href), etag))
 		print("Listed href unchanged =", href == doc.carddav_href)
 		print("Remote ETag unchanged =", etag == doc.carddav_etag)
 		print("Remote matches accepted card =", push.same_update(doc.carddav_raw, remote.raw))

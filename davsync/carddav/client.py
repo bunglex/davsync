@@ -10,6 +10,8 @@ from defusedxml import DefusedXmlException
 from defusedxml.ElementTree import fromstring
 from frappe.utils.password import get_decrypted_password
 
+DAVMAIL_GUARD = "X-DavSync-Update"
+DAVMAIL_VERSION = "preserve-photo-v1"
 TIMEOUT = 30
 MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 CHUNK_BYTES = 64 * 1024
@@ -161,6 +163,8 @@ def is_address_book(entry):
 
 
 class CardDAVClient:
+	davmail = False
+	guarded_member = None
 	HOME_SET = "card:addressbook-home-set"
 	MULTIGET = "card:addressbook-multiget"
 	DATA = "card:address-data"
@@ -168,6 +172,7 @@ class CardDAVClient:
 
 	def __init__(self, account: str):
 		values = frappe.get_doc("CardDAV Account", account)
+		self.davmail = bool(values.get("davmail_graph"))
 		self.server_url = values.server_url
 		self.address_book_url = values.address_book_url or ""
 		self.session = requests.Session()
@@ -354,7 +359,15 @@ class CardDAVClient:
 		etag = response.headers.get("ETag")
 		if not etag:
 			raise CardDAVError("Written contact has no ETag")
+		self.guarded_member = None
+		if response.headers.get(DAVMAIL_GUARD) == DAVMAIL_VERSION:
+			self.davmail = True
+			self.guarded_member = (url, etag)
 		return response.content.decode("utf-8-sig"), etag
+
+	def check_update_guard(self, href, etag):
+		if self.davmail and self.guarded_member != (self.member(href), etag):
+			raise CardDAVError("DavMail cannot guarantee photograph preservation. Update blocked.")
 
 	def put_card(self, href, text, etag):
 		"""Write a vCard and retain the server's resource location."""
@@ -364,6 +377,10 @@ class CardDAVClient:
 			check_validator(etag)
 		headers = {"Content-Type": "text/vcard; charset=utf-8"}
 		headers.update({"If-Match": etag} if etag else {"If-None-Match": "*"})
+		if etag and self.davmail:
+			self.check_update_guard(href, etag)
+			self.guarded_member = None
+			headers[DAVMAIL_GUARD] = DAVMAIL_VERSION
 		response = self.request(
 			"PUT", url, headers=headers, data=text.encode(), allow={412}, retry=False
 		)
@@ -440,6 +457,8 @@ class CardDAVClient:
 			sleep(retry_delay(response, attempt))
 		if error:
 			raise error from None
+		if "davmail" in str(response.headers.get("Server", "")).lower():
+			self.davmail = True
 		if 300 <= status < 400:
 			raise CardDAVError(f"{method} {path} was redirected; set the final URL instead")
 		if status >= 400 and status not in allow:

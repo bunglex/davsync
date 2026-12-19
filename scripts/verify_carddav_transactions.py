@@ -39,6 +39,32 @@ def verify():
 
     assert not write_intent.has_unresolved(ACCOUNT)
 
+    # The update hold must outlive the caller even if the metadata save rolls back.
+    contact = "DAVSync UPDATE TEST " + uuid.uuid4().hex
+    digest = "a" * 64
+    try:
+        db.rollback()
+        try:
+            with write_intent.account_operation(ACCOUNT):
+                write_intent.reserve_update(
+                    ACCOUNT, contact, "A" * 200, "/test.vcf", "/linked.vcf", '"v1"', digest
+                )
+                assert write_intent.pending_update(contact).proposal_hash == digest
+                write_intent.finish_update(contact, digest)
+                raise RuntimeError("rollback")
+        except RuntimeError as exc:
+            assert str(exc) == "rollback"
+        assert write_intent.has_unresolved(ACCOUNT)
+        assert write_intent.pending_update(contact).remote_uid == "A" * 200
+        write_intent.finish_update(contact, digest)
+        db.commit()
+        assert not write_intent.has_unresolved(ACCOUNT)
+        print("PASS: durable update hold, rollback and completion")
+    finally:
+        db.rollback()
+        write_intent.finish_update(contact, digest)
+        db.commit()
+
     for fail in (False, True):
         db.rollback()
 

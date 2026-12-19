@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import frappe
@@ -49,6 +50,9 @@ class TestLiveServer(IntegrationTestCase):
 		).name
 		for patcher in (
 			patch.object(frappe.db, "commit"),
+			patch.object(
+				push.write_intent, "independent_database", side_effect=lambda: nullcontext(frappe.db)
+			),
 			patch.object(sync, "today", lambda: "2026-07-01"),
 		):
 			patcher.start()

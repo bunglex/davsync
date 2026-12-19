@@ -200,3 +200,37 @@ class TestCardDAVPut(TestCase):
 			)
 
 		client.send.assert_called_once()
+
+	def test_davmail_without_capability_blocks_even_if_no_photo_visible(self):
+		from davsync.carddav.client import CardDAVError
+
+		client = CardDAVClient.__new__(CardDAVClient)
+		client.server_url = client.address_book_url = BOOK
+		client.send = Mock(
+			return_value=(
+				Mock(
+					status_code=200,
+					headers={"ETag": '"v1"', "Server": "DavMail Gateway 7.1.0"},
+					content=b"BEGIN:VCARD\nEND:VCARD",
+				),
+				None,
+			)
+		)
+		client.read_card(HREF)
+		self.assertRaises(CardDAVError, client.put_card, HREF, "edit", '"v1"')
+		client.send.assert_called_once()
+
+	def test_guard_only_valid_for_current_member_and_version(self):
+		from davsync.carddav.client import DAVMAIL_GUARD, DAVMAIL_VERSION, CardDAVError
+
+		client = self.client(200, {"ETag": '"v1"', DAVMAIL_GUARD: DAVMAIL_VERSION})
+		client.request.return_value.content = b"PHOTO;VALUE=uri:example"
+		client.read_card(HREF)
+		for href, version in ((HREF, '"v2"'), ("/contacts/other.vcf", '"v1"')):
+			self.assertRaises(CardDAVError, client.put_card, href, "edit", version)
+		client.put_card(HREF, "edit", '"v1"')
+		headers = client.request.call_args.kwargs["headers"]
+		self.assertEqual(headers[DAVMAIL_GUARD], DAVMAIL_VERSION)
+		self.assertEqual(headers["If-Match"], '"v1"')
+		self.assertRaises(CardDAVError, client.put_card, HREF, "edit", '"v1"')
+		self.assertEqual(client.request.call_count, 2)

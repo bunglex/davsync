@@ -38,13 +38,14 @@ class TestProtectedUpdate(TestCase):
         )
 
         for name in (
-            "store", "now_datetime", "create_card",
+            "write_intent", "store", "now_datetime", "create_card",
             "card_from_contact", "same_card"
         ):
             patcher = patch.object(push, name)
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
 
+        self.write_intent.pending_update.return_value = None
         self.same_card.return_value = False
         self.card_from_contact.return_value = vcard.Card(
             uid="ActualUID", fn="Updated Contact"

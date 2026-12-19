@@ -33,6 +33,7 @@ class TestProtectedCreation(TestCase):
 			setattr(self, name, patcher.start())
 			self.addCleanup(patcher.stop)
 
+		self.write_intent.pending_update.return_value = None
 		self.write_intent.reserve.return_value = "intent"
 
 	def create(self):

@@ -19,6 +19,7 @@
   "owner_user",
   "enabled",
   "push_enabled",
+  "davmail_graph",
   "sync_token",
   "last_sync",
   "last_error",
@@ -102,6 +103,13 @@
    "fieldtype": "Check",
    "label": "Push Enabled",
    "default": "1"
+  },
+  {
+   "fieldname": "davmail_graph",
+   "fieldtype": "Check",
+   "label": "Require DavMail Graph update protection",
+   "description": "Require a photo-preserving gateway for existing contact updates, even behind a proxy that hides the Server header.",
+   "default": "0"
   },
   {
    "fieldname": "sync_token",
@@ -297,5 +305,5 @@
    "email": 1
   }
  ],
- "modified": "2026-12-18 12:00:00.000000"
+ "modified": "2026-12-19 20:01:00.000000"
 }

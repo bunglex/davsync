@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 import uuid
@@ -57,6 +58,8 @@ def enqueue_contact_push(doc, method=None) -> None:
 	if frappe.flags.in_carddav_pull:
 		return
 	if method == "on_trash":
+		if doc.carddav_account and write_intent.pending_update(doc.name):
+			frappe.throw(frappe._("Reconcile the pending CardDAV update before deleting this contact."))
 		if (
 			doc.carddav_account
 			and policy.enabled(doc.carddav_account)
@@ -120,7 +123,7 @@ def stop_batch_if_unresolved(account, exc):
 	if write_intent.has_unresolved(account):
 		frappe.db.commit()
 		raise CardDAVError(
-			"CardDAV batch stopped because a contact creation "
+			"CardDAV batch stopped because a contact write "
 			"is unresolved. Reconcile it before continuing."
 		) from exc
 
@@ -240,7 +243,7 @@ def push_contact(account: str, contact: str, settings=None, client=None) -> str:
 	settings = settings or can_push(account)
 	if not settings:
 		return "skipped"
-	doc = frappe.get_doc("Contact", contact)
+	doc = frappe.get_doc("Contact", contact, for_update=True)
 	if doc.carddav_account and doc.carddav_account != account:
 		return "skipped"
 	if policy.enabled(account) and policy.held(account, contact, bool(doc.carddav_href)):
@@ -253,6 +256,10 @@ def push_contact(account: str, contact: str, settings=None, client=None) -> str:
 
 
 def sync_card(doc, account, settings, client):
+	if (
+		doc.exclude_from_address_book or doc.archived or not is_visible(doc, settings.owner_user)
+	) and write_intent.pending_update(doc.name):
+		raise CardDAVError("Resolve the outstanding contact update before unlinking or deleting.")
 	if doc.exclude_from_address_book:
 		return exclude_card(doc, account, client)
 	if doc.archived:
@@ -455,6 +462,9 @@ def create_card(client, account, doc, href, card, text):
 
 
 def write_card(client, account, doc, book_url):
+	pending = write_intent.pending_update(doc.name)
+	if pending:
+		return recover_update(client, account, doc, pending)
 	card = card_from_contact(doc)
 	href = doc.carddav_href
 	if not href:
@@ -512,6 +522,8 @@ def write_card(client, account, doc, book_url):
 				current_etag,
 			)
 			return "review"
+		if client.davmail is True:
+			raise CardDAVError("DavMail contact changed. Review the new revision before updating.")
 		# Merge remote-only properties using the verified resource.
 		take_remote_only(doc, current)
 		doc.carddav_raw = current.raw
@@ -520,10 +532,90 @@ def write_card(client, account, doc, book_url):
 		text = vcard.render(card, current.raw)
 		verified_card(text, doc.carddav_uid)
 
+	client.check_update_guard(href, current_etag)
+	if client.davmail is True and photo_lines(text) != photo_lines(current.raw):
+		raise CardDAVError("DavMail photo changes require separate review.")
 	return update_card(client, account, doc, href, text, current_etag)
 
 
+def photo_lines(text):
+	return sorted(prop.line for prop in vcard.parse_props(vcard.unfold(text)) if prop.name == "PHOTO")
+
+
+def proposal_hash(text):
+	lines = sorted(without_rev(vcard.unfold(text)))
+	return hashlib.sha256(json.dumps(lines).encode()).hexdigest()
+
+
+def recover_update(client, account, doc, pending):
+	"""Read only on the DAV side. No merge, create, retry or fallback to PUT."""
+	if (
+		pending.contact_name != doc.name
+		or pending.account != account
+		or doc.carddav_account != account
+		or doc.carddav_uid != pending.remote_uid
+		or doc.carddav_href != pending.linked_href
+		or not doc.carddav_etag
+		or doc.archived
+		or doc.exclude_from_address_book
+	):
+		raise CardDAVError("Outstanding contact update identity changed. Review required.")
+	href, etag, raw = client.read_update_target(pending.requested_href, pending.remote_uid, pending.base_etag)
+	check_validator(etag)
+	check_location(account, doc, href)
+	remote = verified_card(raw, pending.remote_uid)
+	if href != pending.requested_href or etag == pending.base_etag:
+		raise CardDAVError("Outstanding update unconfirmed. Review required.")
+	if proposal_hash(remote.raw) != pending.proposal_hash:
+		if policy.enabled(account):
+			policy.queue(
+				account, href, remote.uid, "Conflict", policy.difference(doc, remote), doc, remote, etag
+			)
+			# The durable review now owns the hold, in this same transaction.
+			write_intent.finish_update(doc.name, pending.proposal_hash)
+			return "review"
+		raise CardDAVError("Outstanding update conflicts with remote changes. Review required.")
+	card = card_from_contact(doc)
+	if policy.enabled(account):
+		check_outgoing_addresses(doc, card)
+	if not same_update(vcard.render(card, doc.carddav_raw), remote.raw):
+		raise CardDAVError("Local proposal changed after the attempted update. Review required.")
+	result = accept_update(account, doc, href, etag, remote)
+	write_intent.finish_update(doc.name, pending.proposal_hash)
+	return result
+
+
+def reconcile_update(account, contact):
+	"""Operator-only bench entry point, including when account push is off."""
+	with write_intent.account_transaction_isolation(), write_intent.account_lock(account):
+		try:
+			doc = frappe.get_doc("Contact", contact, for_update=True)
+			pending = write_intent.pending_update(contact)
+			settings = frappe.get_doc(policy.ACCOUNT, account)
+			if not settings.enabled or not is_visible(doc, settings.owner_user):
+				raise CardDAVError("Reconciliation requires an enabled account and a visible Contact.")
+			if not pending or pending.account != account or policy.pending(account, contact_name=contact):
+				raise CardDAVError("No eligible update intent or pending review.")
+			with country_cache():
+				status = recover_update(CardDAVClient(account), account, doc, pending)
+			frappe.db.commit()
+			return status
+		except Exception:
+			frappe.db.rollback()
+			raise
+
+
 def update_card(client, account, doc, href, text, current_etag):
+	digest = proposal_hash(text)
+	write_intent.reserve_update(
+		account, doc.name, doc.carddav_uid, href, doc.carddav_href, current_etag, digest
+	)
+	result = send_update(client, account, doc, href, text, current_etag)
+	write_intent.finish_update(doc.name, digest)
+	return result
+
+
+def send_update(client, account, doc, href, text, current_etag):
 	# A failed gateway response does not tell us whether the provider saved
 	# the change. Never issue a second PUT or fall back to creation.
 	try:
@@ -541,17 +633,21 @@ def update_card(client, account, doc, href, text, current_etag):
 		check_validator(remote_etag)
 	except CardDAVError as exc:
 		if failure:
-			raise CardDAVError(f"PUT {failure}. Could not verify the outcome. Pull before retrying.") from exc
+			raise CardDAVError(
+				f"PUT {failure}. Could not verify the outcome. Reconcile the outstanding update."
+			) from exc
 		raise
 
 	if remote_etag == current_etag:
 		raise CardDAVError(f"PUT {failure or 'response'}. Remote ETag unchanged. Update unconfirmed.")
 	if reported_etag and reported_etag != remote_etag:
-		raise CardDAVError("Contact version changed after PUT. Pull before retrying.")
+		raise CardDAVError("Contact version changed after PUT. Reconcile the outstanding update.")
+	if client.davmail is True and not same_update(text, remote.raw):
+		raise CardDAVError("DavMail read-back differs from the complete proposal. Review required.")
 	if failure and not same_update(text, remote.raw):
-		raise CardDAVError(f"PUT {failure}. Remote contents differ. Pull before retrying.")
+		raise CardDAVError(f"PUT {failure}. Remote contents differ. Reconcile the outstanding update.")
 	if policy.values(vcard.parse(text)) != policy.values(remote):
-		raise CardDAVError("Contact contents differ after PUT. Pull before retrying.")
+		raise CardDAVError("Contact contents differ after PUT. Reconcile the outstanding update.")
 	return accept_update(account, doc, remote_href, remote_etag, remote)
 
 

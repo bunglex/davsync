@@ -179,17 +179,27 @@ class TestUpdateRecovery(PolicyCase):
 		self.assertRaises(CardDAVError, push.push_contact, self.account, doc.name)
 		self.assertFalse(FakeServer.calls)
 
-	def test_success_response_with_missing_address_or_changed_version(self):
+	def test_success_response_with_missing_address(self):
+		self.check_bad_success('"new"', "contents differ")
+
+	def test_success_response_with_changed_version(self):
+		self.check_bad_success('"race"', "version changed")
+
+	def check_bad_success(self, reported, reason):
 		doc = self.changed()
 		original = doc.carddav_etag
 		server = FakeServer(self.account)
-		for reported, data in (('"new"', doc.carddav_raw.replace(WORK, "")), ('"race"', doc.carddav_raw)):
-			with (
-				patch.object(server, "put_card", return_value=(self.href, reported)),
-				patch.object(server, "reconcile_card", return_value=(self.href, '"new"', data)),
-			):
-				self.assertRaises(CardDAVError, push.push_contact, self.account, doc.name, client=server)
-				self.assertEqual(doc.reload().carddav_etag, original)
+		data = doc.carddav_raw.replace(WORK, "")
+		with (
+			patch.object(server, "put_card", return_value=(self.href, reported)) as put,
+			patch.object(server, "reconcile_card", return_value=(self.href, '"new"', data)),
+		):
+			self.assertRaisesRegex(
+				CardDAVError, reason, push.push_contact, self.account, doc.name, client=server
+			)
+			put.assert_called_once()
+			self.assertEqual(doc.reload().carddav_etag, original)
+			self.assertTrue(push.write_intent.has_unresolved(self.account))
 
 	def test_export_only_current_direct_contact_addresses(self):
 		from davsync.carddav import pull
@@ -235,3 +245,116 @@ class TestUpdateRecovery(PolicyCase):
 		frappe.db.set_value("Address", home, "carddav_type", "work")
 		self.assertRaisesRegex(CardDAVError, "ambiguous", push.push_contact, self.account, doc.name)
 		self.assertFalse(FakeServer.calls)
+
+	def test_uncertain_before_save_survives_next_pass(self):
+		doc = self.changed()
+		server = FakeServer(self.account)
+		with patch.object(server, "put_card", side_effect=TransportError()) as put:
+			for _ in range(2):
+				self.assertRaises(CardDAVError, push.push_contact, self.account, doc.name, client=server)
+			put.assert_called_once()
+		self.assertTrue(push.write_intent.has_unresolved(self.account))
+		self.assertEqual(push.write_intent.pending_update(doc.name).base_etag, doc.carddav_etag)
+		with self.assertRaises(CardDAVError), push.write_intent.account_operation(self.account):
+			self.fail("account must remain blocked")
+		self.assertFalse(FakeServer.calls)
+
+	def test_late_commit_recovers_even_with_push_off(self):
+		doc = self.changed()
+		server = FakeServer(self.account)
+		with patch.object(server, "put_card", side_effect=TransportError()) as put:
+			self.assertRaises(CardDAVError, push.push_contact, self.account, doc.name, client=server)
+		# Simulate the original request settling after the first read-back.
+		FakeServer.cards[self.href] = FakeServer.new_etag(), put.call_args.args[1]
+		frappe.db.set_value(policy.ACCOUNT, self.account, "push_enabled", 0)
+		with patch.object(frappe.db, "commit"):
+			self.assertEqual(push.reconcile_update(self.account, doc.name), "updated")
+		self.assertFalse(push.write_intent.has_unresolved(self.account))
+		self.assertEqual(doc.reload().carddav_etag, FakeServer.cards[self.href][0])
+		self.assertFalse(FakeServer.calls)
+
+	def test_new_local_edit_does_not_replace_inflight_proposal(self):
+		doc = self.changed()
+		with patch.object(push, "store", side_effect=RuntimeError("rollback")):
+			self.assertRaises(RuntimeError, push.push_contact, self.account, doc.name)
+		frappe.db.set_value("Contact", doc.name, "designation", "New edit")
+		self.assertRaisesRegex(CardDAVError, "Local proposal", push.push_contact, self.account, doc.name)
+		self.assertTrue(push.write_intent.has_unresolved(self.account))
+		self.assertEqual(len(FakeServer.calls), 1)
+
+	def test_failed_reservation_blocks_update(self):
+		doc = self.changed()
+		with patch.object(push.write_intent, "reserve_update", side_effect=RuntimeError()):
+			self.assertRaises(RuntimeError, push.push_contact, self.account, doc.name)
+		self.assertFalse(FakeServer.calls)
+
+	def test_davmail_photo_guard_precedes_reservation(self):
+		doc = self.changed()
+		server = FakeServer(self.account)
+		server.davmail = True
+		self.assertRaisesRegex(
+			CardDAVError, "photograph", push.push_contact, self.account, doc.name, client=server
+		)
+		self.assertFalse(FakeServer.calls)
+		self.assertFalse(push.write_intent.has_unresolved(self.account))
+
+	def test_guarded_gateway_blocks_unseen_revision_in_legacy_mode(self):
+		doc = self.changed()
+		frappe.db.set_value(policy.ACCOUNT, self.account, "frappe_authoritative", 0)
+		server = FakeServer(self.account)
+		server.davmail = True
+		self.edit("X-EXTRA:untouched", "X-EXTRA:concurrent", sync=False)
+		self.assertRaisesRegex(
+			CardDAVError, "revision", push.push_contact, self.account, doc.name, client=server
+		)
+		self.assertFalse(FakeServer.calls)
+
+	def test_photo_change_in_readback_holds_even_on_200(self):
+		doc = self.changed()
+		server = FakeServer(self.account)
+		server.davmail = True
+		server.guarded_member = server.member(self.href), doc.carddav_etag
+
+		def save(href, text, etag):
+			return href, server.put(href, text.replace("X-EXTRA:untouched", "PHOTO;VALUE=uri:test"), etag)
+
+		with patch.object(server, "put_card", side_effect=save):
+			self.assertRaisesRegex(
+				CardDAVError, "read-back", push.push_contact, self.account, doc.name, client=server
+			)
+		self.assertTrue(push.write_intent.has_unresolved(self.account))
+		self.assertEqual(len(FakeServer.calls), 1)
+
+	def test_uncertain_contact_cannot_be_rebound_or_deleted(self):
+		doc = self.changed()
+		with patch.object(push, "store", side_effect=RuntimeError("rollback")):
+			self.assertRaises(RuntimeError, push.push_contact, self.account, doc.name)
+		self.assertRaises(frappe.ValidationError, push.enqueue_contact_push, doc, "on_trash")
+		frappe.db.set_value("Contact", doc.name, "carddav_href", ALIAS)
+		self.assertRaisesRegex(CardDAVError, "identity", push.push_contact, self.account, doc.name)
+		self.assertTrue(push.write_intent.has_unresolved(self.account))
+		self.assertEqual(len(FakeServer.calls), 1)
+
+	def test_standard_provider_photo_unchanged(self):
+		doc = self.start(HOME, WORK, "item1.PHOTO;VALUE=uri:https://example.invalid/picture")
+		frappe.db.set_value("Contact", doc.name, "designation", "Updated")
+		self.assertEqual(push.push_contact(self.account, doc.name), "updated")
+		self.assertIn("item1.PHOTO;VALUE=uri:https://example.invalid/picture", FakeServer.cards[self.href][1])
+		self.assertFalse(push.write_intent.has_unresolved(self.account))
+
+	def test_davmail_blocks_proposed_photo_change(self):
+		doc = self.changed()
+		server = FakeServer(self.account)
+		server.davmail = True
+		server.guarded_member = server.member(self.href), doc.carddav_etag
+		render = vcard.render
+
+		def edited(*args):
+			return render(*args).replace("END:VCARD", "PHOTO;ENCODING=b:YWJj\r\nEND:VCARD")
+
+		with patch.object(vcard, "render", side_effect=edited):
+			self.assertRaisesRegex(
+				CardDAVError, "photo changes", push.push_contact, self.account, doc.name, client=server
+			)
+		self.assertFalse(FakeServer.calls)
+		self.assertFalse(push.write_intent.has_unresolved(self.account))

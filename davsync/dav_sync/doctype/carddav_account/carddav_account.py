@@ -47,7 +47,7 @@ class CardDAVAccount(Document):
 		acquire_account_lock_for_transaction(self.name)
 		if has_unresolved(self.name):
 			frappe.throw(
-				_("Resolve pending CardDAV creations before changing the address book connection.")
+				_("Resolve pending CardDAV writes before changing the address book connection.")
 			)
 		if frappe.db.exists("Contact", {"carddav_account": self.name}):
 			frappe.throw(
