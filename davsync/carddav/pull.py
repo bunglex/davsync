@@ -39,6 +39,8 @@ UPDATED_ADDRESS_FIELDS = ("address_line2", "state", "country", "carddav_type")
 ADDRESS_TYPES = {"home": "Personal", "work": "Office"}
 NO_NAME = "-"
 PHOTO_PREFIX = "carddav-photo-"
+# These are distinct postal labels, even when the Country link is identical.
+UK_NATIONS = {name.lower(): name for name in ("England", "Wales", "Scotland", "Northern Ireland")}
 COUNTRY_ALIASES = {
 	"deutschland": "Germany",
 	"österreich": "Austria",
@@ -675,6 +677,10 @@ def countries():
 		for alias, name in COUNTRY_ALIASES.items():
 			if name in lookup.values():
 				lookup[alias] = name
+		if "United Kingdom" in lookup.values():
+			for nation in UK_NATIONS:
+				# Respect an explicitly configured Country on a customised site.
+				lookup.setdefault(nation, "United Kingdom")
 		cache["countries"] = lookup
 	return cache["countries"]
 
@@ -683,6 +689,11 @@ def country_for(text):
 	# Fall back only on omission, never on a failed lookup.
 	text = cstr(text).strip() or cstr(default_country()).strip()
 	return countries().get(text.lower()) if text else None
+
+
+def uk_nation(text):
+	nation = UK_NATIONS.get(cstr(text).strip().lower())
+	return nation if nation and country_for(nation) == "United Kingdom" else None
 
 
 def photo_file(doc):

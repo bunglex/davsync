@@ -31,6 +31,7 @@ def differences(before, after):
 		if proposed - original:
 			flags.add("added_distinct_" + field)
 	if "addresses" in flags:
+		flags.update(push.country_holds(before.addresses, after.addresses))
 		left, right = address_review.group(old["addresses"]), address_review.group(new["addresses"])
 		if len(old["addresses"]) > len(new["addresses"]):
 			flags.add("fewer_addresses")

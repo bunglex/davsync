@@ -10,6 +10,7 @@ from frappe.utils import cstr
 from davsync.carddav import address_usage, policy, pull, push, vcard
 
 KEEP = "Keep Frappe"
+LABEL = "Accept country label"
 ADD = "Add address"
 CORRECT = "Correct address"
 MOVE = "Record move"
@@ -71,12 +72,21 @@ def plan(doc, incoming):
 			key = pull.location_key(target) if target else None
 			# A location already present under a different label may be a reclassification.
 			# Never convert it into a deletion plus a duplicate insertion.
-			if new and target and location(new) == key and counts[key] == 1:
-				continue
-			if not new and not rows:
-				continue
 			matched = target and old and location(old) == key and original_counts[key] == 1
-			if not new:
+			if new and target and location(new) == key and counts[key] == 1:
+				# The same physical Address can have a more precise label in the vCard.
+				# Review that label without duplicating or mutating a shared location.
+				if not (
+					matched
+					and old["country"] != new["country"]
+					and (pull.uk_nation(old["country"]) or pull.uk_nation(new["country"]))
+				):
+					continue
+				state = "country label"
+				actions.append(LABEL)
+			elif not new and not rows:
+				continue
+			elif not new:
 				if matched and not counts[key]:
 					state = "removed"
 					actions.append(REMOVE)
@@ -169,7 +179,7 @@ def apply(doc, review, items):
 	history = []
 	for item in items:
 		action = item["decision"]
-		if action == KEEP:
+		if action in (KEEP, LABEL):
 			continue
 		new = None
 		if action != REMOVE:

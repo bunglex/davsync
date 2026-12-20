@@ -56,7 +56,8 @@ def comparable_addresses(addresses):
 		if not any(cstr(address.get(key)).strip() for key in vcard.ADR_KEYS):
 			continue
 		raw = cstr(address.get("country")).strip()
-		result.append({**address, "country": pull.country_for(raw) or raw})
+		# The Country link alone cannot distinguish an England-to-Wales change.
+		result.append({**address, "country": pull.uk_nation(raw) or pull.country_for(raw) or raw})
 	return sorted(result, key=vcard.address_key)
 
 

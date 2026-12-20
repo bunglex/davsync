@@ -50,6 +50,7 @@ Restrict System Manager access and protect backups accordingly.
 | Accept | Apply the proposed field groups. |
 | Keep Frappe | Retain local fields and schedule the normal outgoing sync if push is enabled. The existing exporter preserves remote-only fields such as notes and photos. |
 | Correct address | Fix a private location in place and keep its ID. Shared or historical locations require manual review. |
+| Accept country label | Accept a change of UK postal wording for the same location. Keep its Address ID, fields and relationships. |
 | Record move | Create a new Address and switch the selection only if the old location was selected. Preserve the former location and link. |
 | Remove address | End this Contact’s current use of the location. Keep its history. Clear the selection if this was the selected Address. |
 | Add address | Keep all current addresses and the existing selection. Select the new one only for a first address. |
@@ -167,14 +168,41 @@ default, a blank country and GB compare equally. Removing France still changes t
 An unknown country stays unresolved. The original text remains in the saved vCard. On initial
 import the Address country link stays empty if no valid country can be determined. Correct
 address, Record move, Add address and automatic first-address acceptance require a street,
-city and recognised country. If the country is invalid, correct it at the source and sync
-again, or reconcile the address manually in Frappe before choosing **Keep Frappe**.
+city and recognised country. If a legacy Address contains a default country in place of
+an unrecognised value, an unrelated edit could overwrite the original. DAVSync blocks
+a proposed replacement or removal of that address before reserving an update intent.
+A local country selection alone cannot prove an intentional correction. Verify the country
+in the remote address book, correct it there if needed, pull and review the result.
+Other fields can still be sent when the original unrecognised address is unchanged.
 
 DAVSync compares the accepted card, incoming card and local address using the same country
 rules. It preserves a matching remote spelling or omission on export. If a push encounters
 a new remote version differing only by omission or restoration of the default country, it
 waits for the next pull before retrying the local edit. Other concurrent edits still require
 review.
+
+### UK postal labels
+
+England, Wales, Scotland and Northern Ireland resolve to United Kingdom when that
+Country exists and the site has no more specific matching Country. The mapping is
+independent of the default country. An unchanged address retains its provider spelling,
+including case and spacing. The saved vCard retains the original label. There is no
+migration, reimport or change to existing Address records.
+
+An incoming England-to-Wales change requires review even though both use the same
+Country link. If the same unique location is still linked, **Accept country label**
+updates the accepted card without changing the shared location. For an actual change of
+location use the usual **Record move** or **Correct address** review after checking
+both addresses. An omitted country is never treated as an explicit nation.
+
+A Frappe edit to an address labelled with a UK nation cannot establish which nation
+applies at the new location. DAVSync stops that contact's update before PUT if the
+location changes without a clear change to a different recognised country. This
+includes local street corrections to those addresses. Make the address change in the
+provider with the intended nation and pull it for review. Unrelated edits and normal
+addresses labelled United Kingdom or GB follow the existing rules. This guard applies
+to single-contact approvals as well as normal updates and creates no pending write.
+See the [read-only export audit](contact-export-audit.md) before enabling push.
 
 ### Earlier country fix (a3c677a to a6a4865)
 

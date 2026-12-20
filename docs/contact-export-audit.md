@@ -42,6 +42,12 @@ counts only. Inconsistent links or an exception stop the assessment.
 - Address categories distinguish individual components from unmatched or ambiguous
   roles. History and disabled link flags describe the contact and do not establish
   the cause of a difference. Country equivalence uses the configured import rules.
+- `unrecognised_country_hold` counts proposals that would change or remove an address
+  containing an unresolved provider country. `uk_nation_hold` counts changes that could
+  lose a UK nation or carry it to a different location. Both remain visible in
+  `differing`. The update guard blocks the PUT before creating a write intent.
+  Resolve the [postal country](contact-review.md#uk-postal-labels) at source and pull
+  before retrying. These counts are comparisons, not outstanding write intents.
 - `wire_only` means the parsed managed fields agree but the vCard still differs.
 - Investigate unexplained differences before enabling writes. This check does not
   determine remote freshness, queued operations, write eligibility, or whether any

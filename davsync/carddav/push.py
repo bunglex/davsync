@@ -545,10 +545,36 @@ def read_verified_target(client, account, doc, text):
 def check_update_protection(client, href, current_etag, text, current):
 	client.check_update_guard(href, current_etag)
 	proposal = vcard.parse(text)
+	if country_holds(current.addresses, proposal.addresses):
+		raise CardDAVError("Review the postal country in the address book before updating this contact.")
 	check_collapsed_entries(current.phones, proposal.phones, phone_key, "telephone")
 	check_collapsed_entries(current.emails, proposal.emails, email_key, "email")
 	if client.davmail is True and photo_lines(text) != photo_lines(current.raw):
 		raise CardDAVError("DavMail photo changes require separate review.")
+
+
+def country_holds(accepted, proposed):
+	"""A generic Frappe country alone cannot authorise losing a more precise or unknown label."""
+	holds = set()
+	remaining = list(proposed)
+	for old in accepted:
+		if old in remaining:
+			remaining.remove(old)
+			continue
+		raw = cstr(old.get("country")).strip()
+		if not raw:
+			continue
+		if not pull.country_for(raw):
+			holds.add("unrecognised_country_hold")
+		elif pull.uk_nation(raw):
+			# A unique explicit change to a different Country is representable locally.
+			# Within the UK a changed location needs its nation confirmed at source.
+			matches = [a for a in proposed if a["type"] == old["type"]]
+			unique = len(matches) == 1 and sum(a["type"] == old["type"] for a in accepted) == 1
+			new = matches[0]["country"].strip() if unique else ""
+			if not new or pull.country_for(new) in (None, "United Kingdom"):
+				holds.add("uk_nation_hold")
+	return holds
 
 
 def photo_lines(text):
@@ -741,7 +767,7 @@ def country_omission_only(base, current):
 		if first and second:
 			return False
 		default = pull.country_for("")
-		if not default or pull.country_for(first or second) != default:
+		if not default or pull.uk_nation(first or second) or pull.country_for(first or second) != default:
 			return False
 		omitted = True
 	return omitted
@@ -964,9 +990,14 @@ def country(row, keyed, remote):
 	# A resolved default may have been omitted on the wire. Preserve that spelling
 	# (including an empty string) until the local country actually changes.
 	if keyed and (not row.country or keyed[1]["country"] == row.country):
-		return keyed[0].get("country") or ""
+		raw = keyed[0].get("country") or ""
+		if not pull.uk_nation(raw) or pull.location_key(keyed[1]) == pull.location_key(row):
+			return raw
 	for raw, fields in remote:
 		if row.country and fields["country"] == row.country and pull.has_content(fields):
+			if pull.uk_nation(raw.get("country")):
+				# Same role alone is insufficient evidence that a new location is in the same nation.
+				continue
 			return raw.get("country") or ""
 	return cstr(row.country)
 

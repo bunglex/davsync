@@ -5,6 +5,7 @@ import frappe
 
 from davsync import settings
 from davsync.carddav import policy, pull, push
+from davsync.carddav.client import CardDAVError
 from davsync.tests.test_contacts import ContactSyncCase, FakeServer
 
 HOME = "ADR;TYPE=HOME:;;99 Example Road;Leeds;;LS1 1AA;United Kingdom"
@@ -439,9 +440,14 @@ class TestAddressCountries(PolicyCase):
 		doc = self.start(NO_COUNTRY + "Atlantis")
 		self.assertFalse(frappe.db.get_value("Address", doc.address, "country"))
 		self.assertEqual(push.push_contact(self.account, doc.name), "unchanged")
+		# A populated local link is indistinguishable from a legacy default.
+		# Resolve the unknown country at source before allowing a replacement.
 		frappe.db.set_value("Address", doc.address, "country", UK)
-		self.assertEqual(push.push_contact(self.account, doc.name), "updated")
-		self.assertEqual(self.remote(self.href).addresses[0]["country"], UK)
+		self.assertRaisesRegex(CardDAVError, "country", push.push_contact, self.account, doc.name)
+		self.assertEqual(self.remote(self.href).addresses[0]["country"], "Atlantis")
+		self.edit("Atlantis", UK)
+		self.assertEqual(push.push_contact(self.account, doc.name), "unchanged")
+		self.assertFalse(FakeServer.calls)
 
 	def test_invalid_country_blocks_all_address_actions(self):
 		doc = self.start(HOME)

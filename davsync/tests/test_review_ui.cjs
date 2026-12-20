@@ -118,3 +118,17 @@ test("mixed plan has one required choice per change and sends no postal values",
 		"work-key": "Add address", "other-key": "Remove address",
 	});
 });
+
+test("country label review shows both nations without offering a move", async () => {
+	const { frappe, frm, handlers, buttons, calls } = desk();
+	frappe.items = [{
+		slot: "home", state: "country label", previous: [{ country: "England" }],
+		current: [{ country: "United Kingdom" }], incoming: [{ country: "Wales" }],
+		key: "home-key", actions: ["Keep Frappe", "Accept country label"],
+	}];
+	await handlers["CardDAV Contact Change"](frm);
+	assert.deepEqual(Object.keys(buttons), ["Keep Frappe", "Accept country label"]);
+	buttons["Accept country label"]();
+	assert.match(frappe.confirmation, /England.*United Kingdom.*Wales/);
+	assert.equal(calls[0].action, "Accept country label");
+});
