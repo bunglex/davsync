@@ -319,8 +319,18 @@ def birthday_line(prop, birthday, version):
 
 
 def address_value(address, base_value=""):
-	head = components(base_value, 2)
-	return ";".join(escape(v) for v in head + [address.get(k) or "" for k in ADR_KEYS])
+	# Retain opaque box/suite fields, original escapes and omitted trailing
+	# components when a different part of the same address changes.
+	parts = split_unescaped(base_value, ";") if base_value else [""] * 7
+	for index, key in enumerate(ADR_KEYS, start=2):
+		value = address.get(key) or ""
+		if index >= len(parts):
+			if not value:
+				continue
+			parts.extend([""] * (index + 1 - len(parts)))
+		if unescape(parts[index]) != value:
+			parts[index] = escape(value)
+	return ";".join(parts)
 
 
 class Renderer:
@@ -367,7 +377,12 @@ class Renderer:
 		self.lines = [line for line in self.lines if line is not None]
 
 	def single(self, name, parsed, wanted, make_line):
-		for i in self.indexes(name)[1:]:
+		# parse() exposes the last occurrence. Leave all earlier provider
+		# variants intact when the represented value has not changed.
+		existing = self.indexes(name)
+		if existing and parsed(self.props[existing[-1]]) == wanted:
+			return
+		for i in existing[1:]:
 			if parsed(self.props[i]) != wanted:
 				self.remove(i)
 		self.compact()

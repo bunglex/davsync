@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 import uuid
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from itertools import islice
 from urllib.parse import urlparse
@@ -543,6 +544,9 @@ def read_verified_target(client, account, doc, text):
 
 def check_update_protection(client, href, current_etag, text, current):
 	client.check_update_guard(href, current_etag)
+	proposal = vcard.parse(text)
+	check_collapsed_entries(current.phones, proposal.phones, phone_key, "telephone")
+	check_collapsed_entries(current.emails, proposal.emails, email_key, "email")
 	if client.davmail is True and photo_lines(text) != photo_lines(current.raw):
 		raise CardDAVError("DavMail photo changes require separate review.")
 
@@ -791,6 +795,12 @@ def card_from_contact(doc) -> vcard.Card:
 		addresses=addresses(doc, base),
 	)
 	card.given, card.family = names(doc, base)
+	# Preserve the original spelling whenever the local field still matches
+	# what the importer could store. Keep deliberate changes field-specific.
+	for field in ("given", "family", "prefix", "suffix", "org", "title"):
+		original = getattr(base, field)
+		if getattr(card, field) == vcard.no_markup(original).strip():
+			setattr(card, field, original)
 	if (card.given, card.family, card.prefix, card.suffix) == (
 		base.given,
 		base.family,
@@ -803,7 +813,11 @@ def card_from_contact(doc) -> vcard.Card:
 
 def names(doc, base):
 	given, family = cstr(doc.first_name).strip(), cstr(doc.last_name).strip()
-	if not family and not (base.given or base.family) and given in (pull.fallback_name(base), pull.NO_NAME):
+	if (
+		not family
+		and not (base.given or base.family)
+		and given in (vcard.no_markup(pull.fallback_name(base)).strip(), pull.NO_NAME)
+	):
 		return "", ""
 	return given, family
 
@@ -819,40 +833,68 @@ def birthday(doc, base):
 	return value if BIRTHDAY.fullmatch(value) else base.birthday
 
 
-def emails(doc, base):
-	remote = {}
-	for address, label in base.emails:
-		remote.setdefault(address.strip().lower(), (address, label))
-	result = []
-	for row in doc.email_ids:
-		address = pull.email_of(row)
-		if address:
-			result.append((remote.get(address, (address,))[0], cstr(row.carddav_type)))
-	result += [
-		(address, label)
-		for address, label in base.emails
-		if not validate_email_address(address.strip().lower())
-	]
+def email_key(value):
+	return validate_email_address(vcard.no_markup(value).strip().lower()) or ""
+
+
+def phone_key(value):
+	value = vcard.no_markup(value).strip()
+	return (pull.normalized_phone(value) or value) if value else ""
+
+
+def entry_groups(entries, key):
+	groups = defaultdict(list)
+	for value, label in entries:
+		groups[key(value)].append((value, label))
+	return groups
+
+
+def check_collapsed_entries(accepted, proposed, key, kind):
+	"""One local row can stand for several provider fields. Never guess which was edited."""
+	remaining = Counter(proposed)
+	for group in entry_groups(accepted, key).values():
+		if len(group) > 1 and Counter(group) - remaining:
+			raise CardDAVError(f"Ambiguous {kind} change. Review repeated entries in the address book first.")
+
+
+def export_entries(accepted, local, key):
+	"""Reverse import deduplication per value, including labels and original wire spelling."""
+	original = entry_groups(accepted, key)
+	# Empty or unrepresentable properties have no editable local row.
+	result = list(original.pop("", []))
+	for value, rows in entry_groups(local, key).items():
+		source = original.get(value, [])
+		if not source:
+			result.extend((raw, label or "") for raw, label in rows)
+			continue
+		if len(rows) == 1 and rows[0][1] == vcard.no_markup(source[0][1]):
+			# set_phones and set_emails keep the first label for a collapsed value.
+			result.extend(source)
+			continue
+		for raw, label in rows:
+			# Unparsed lines have no editable type. Consume each original once.
+			match = next(
+				(item for item in source if label is None or vcard.no_markup(item[1]) == label), None
+			)
+			if match:
+				source.remove(match)
+				result.append(match)
+			else:
+				# A label-only edit should retain the original number or email spelling.
+				spelling = source[0][0] if len(source) == len(rows) == 1 else raw
+				result.append((spelling, label or ""))
 	return result
+
+
+def emails(doc, base):
+	local = [(pull.email_of(row), cstr(row.carddav_type)) for row in doc.email_ids if pull.email_of(row)]
+	return export_entries(base.emails, local, email_key)
 
 
 def phones(doc, base):
-	remote = {}
-	for raw, label in base.phones:
-		raw = raw.strip()
-		remote.setdefault(pull.normalized_phone(raw) or raw, (raw, label))
-	result = []
-	for row in doc.phone_nos:
-		phone = cstr(row.phone).strip()
-		if phone:
-			result.append(
-				(remote.get(pull.normalized_phone(phone) or phone, (phone,))[0], cstr(row.carddav_type))
-			)
-	for line in cstr(doc.phone_unparsed).splitlines():
-		line = line.strip()
-		if line:
-			result.append(remote.get(line, (line, "")))
-	return result
+	local = [(cstr(row.phone).strip(), cstr(row.carddav_type)) for row in doc.phone_nos if row.phone]
+	local.extend((line.strip(), None) for line in cstr(doc.phone_unparsed).splitlines() if line.strip())
+	return export_entries(base.phones, local, phone_key)
 
 
 def addresses(doc, base):
@@ -872,7 +914,11 @@ def addresses(doc, base):
 		],
 		order_by="creation asc",
 	)
-	base_remote = [(r, pull.address_fields(r)) for r in base.addresses]
+	# Match against the same plain fields used on import. Only an active direct
+	# link can supply an exported address, even when the accepted card has more.
+	base_remote = [
+		(r, pull.address_fields({k: vcard.no_markup(v) for k, v in r.items()})) for r in base.addresses
+	]
 	remote = [r for r in base_remote if pull.has_content(r[1])]
 	result = []
 	matched = set()
@@ -890,16 +936,24 @@ def addresses(doc, base):
 			continue
 		same_role = [r for r in remote if r[0]["type"] == label]
 		keyed = next((r for r in same_role if pull.address_key(r[1]) == pull.address_key(fields)), None)
-		result.append(
-			{
-				"street": "\n".join(v for v in (fields["address_line1"], fields["address_line2"]) if v),
-				"city": fields["city"],
-				"region": fields["state"] or "",
-				"postcode": fields["pincode"] or "",
-				"country": country(row, keyed, same_role),
-				"type": label,
-			}
-		)
+		exported = {
+			"street": "\n".join(v for v in (fields["address_line1"], fields["address_line2"]) if v),
+			"city": fields["city"],
+			"region": fields["state"] or "",
+			"postcode": fields["pincode"] or "",
+			"country": country(row, keyed, same_role),
+			"type": label,
+		}
+		if len(same_role) == 1:
+			# A postcode edit must not flatten a multi-line street, trim an
+			# unrelated locality or rewrite a provider's original region.
+			raw, previous = same_role[0]
+			if all(previous[k] == fields[k] for k in ("address_line1", "address_line2")):
+				exported["street"] = raw["street"]
+			for component, field in (("city", "city"), ("region", "state"), ("postcode", "pincode")):
+				if previous[field] == fields[field]:
+					exported[component] = raw[component]
+		result.append(exported)
 	# One stored location can represent more than one unchanged remote ADR. Retain
 	# those extra labels on unrelated pushes only while that location is active.
 	result.extend(raw for raw, fields in remote if pull.location_key(fields) in matched)

@@ -83,7 +83,7 @@ def local_values(doc, *, resolve_countries=True):
 	from davsync.carddav import pull, push
 
 	with push.country_cache():
-		local = values(push.card_from_contact(doc), resolve_countries=resolve_countries)
+		local = values(vcard.plain_card(push.card_from_contact(doc)), resolve_countries=resolve_countries)
 	local["notes"] = doc.notes or ""
 	photo = pull.photo_file(doc)
 	local["photo"] = photo.content_hash if photo else doc.image
