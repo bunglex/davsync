@@ -7,6 +7,8 @@ CardDAV and CalDAV sync for the Frappe Framework
 Before enabling outbound contact updates, review [durable update recovery and
 DavMail photo protection](docs/carddav-update-recovery.md). The #611 gateway
 alone is insufficient for protected Graph contact updates.
+For one explicitly approved update with account push disabled, see
+[the single-contact bench command](docs/single-contact-update.md).
 
 **davsync** is a Frappe v16 app that keeps the site's contacts in step with a CardDAV address book
 and imports a CalDAV calendar. It works with Nextcloud, Radicale, Baïkal, SOGo and other standard

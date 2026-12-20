@@ -492,10 +492,7 @@ def write_card(client, account, doc, book_url):
 	if not doc.carddav_uid:
 		raise CardDAVError("Existing contact has no verified UID")
 
-	verified_card(text, doc.carddav_uid)
-	href, current_etag, current_text = client.read_update_target(href, doc.carddav_uid, doc.carddav_etag)
-	current = verified_card(current_text, doc.carddav_uid)
-	check_location(account, doc, href)
+	href, current_etag, current = read_verified_target(client, account, doc, text)
 
 	if current_etag == doc.carddav_etag:
 		if not same_update(doc.carddav_raw, current.raw):
@@ -532,10 +529,22 @@ def write_card(client, account, doc, book_url):
 		text = vcard.render(card, current.raw)
 		verified_card(text, doc.carddav_uid)
 
+	check_update_protection(client, href, current_etag, text, current)
+	return update_card(client, account, doc, href, text, current_etag)
+
+
+def read_verified_target(client, account, doc, text):
+	verified_card(text, doc.carddav_uid)
+	href, etag, raw = client.read_update_target(doc.carddav_href, doc.carddav_uid, doc.carddav_etag)
+	current = verified_card(raw, doc.carddav_uid)
+	check_location(account, doc, href)
+	return href, etag, current
+
+
+def check_update_protection(client, href, current_etag, text, current):
 	client.check_update_guard(href, current_etag)
 	if client.davmail is True and photo_lines(text) != photo_lines(current.raw):
 		raise CardDAVError("DavMail photo changes require separate review.")
-	return update_card(client, account, doc, href, text, current_etag)
 
 
 def photo_lines(text):
