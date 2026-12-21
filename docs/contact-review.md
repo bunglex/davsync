@@ -181,6 +181,26 @@ a new remote version differing only by omission or restoration of the default co
 waits for the next pull before retrying the local edit. Other concurrent edits still require
 review.
 
+### A county or region previously entered as a country
+
+Older imports can have a valid local Country and no region, while the accepted
+card has the county in its country field. If the provider moves that unrecognised
+text into the empty region and the corrected country resolves to the existing
+Country link, reopen the pending review and choose **Correct address**. Check all
+other proposed fields first. The usual checks for shared, historical and reserved
+locations still apply at approval.
+
+This option requires the same address type, street (including any second line),
+city and non-empty postcode. A competing role at the same street, city and
+postcode prevents this exception. The correction fills only the Address region
+(State/County) and retains the country, Address ID, selection and links. It never
+offers a move or an additional location on the strength of this match. The old
+county text does not become a country alias.
+
+Existing pending reviews use the updated rules when reopened. No reimport or
+database migration is required for this fix. If the local snapshot or the remote
+card has changed, review the refreshed proposal before proceeding.
+
 ### UK postal labels
 
 England, Wales, Scotland and Northern Ireland resolve to United Kingdom when that

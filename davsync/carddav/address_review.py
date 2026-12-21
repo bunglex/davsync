@@ -16,6 +16,7 @@ CORRECT = "Correct address"
 MOVE = "Record move"
 REMOVE = "Remove address"
 BATCH = "Review addresses"
+REGION_CORRECTION = "region correction"
 
 
 def slot(label):
@@ -41,6 +42,28 @@ def group(addresses):
 
 def location(address):
 	return pull.location_key(pull.address_fields(address))
+
+
+def region_correction(old, new, target, base, incoming, active):
+	"""A legacy default can mask a region mistakenly entered in the country field."""
+	misplaced = cstr(old.get("country")).strip()
+	if not misplaced or pull.country_for(misplaced) or cstr(old.get("region")).strip():
+		return False
+	if misplaced.casefold() != cstr(new.get("region")).strip().casefold():
+		return False
+	if any(old.get(k) != new.get(k) for k in ("type", "street", "city", "postcode")):
+		return False
+	# The resolved country must already be stored. Only the empty region can change.
+	fields = pull.address_fields(new)
+	if not fields["pincode"] or push.crm_fields(target) != {**fields, "state": None}:
+		return False
+	# Reject competing roles even if their region or country differs. This
+	# shorter key can veto a correction but cannot establish a match by itself.
+	key = pull.address_key(fields)
+	return all(
+		sum(pull.address_key(row) == key for row in rows) == 1
+		for rows in (active, map(pull.address_fields, base), map(pull.address_fields, incoming))
+	)
 
 
 def plan(doc, incoming):
@@ -96,6 +119,15 @@ def plan(doc, incoming):
 				if not old and not rows:
 					state = "added"
 					actions.append(ADD)
+				elif (
+					old
+					and target
+					and not matched
+					and region_correction(old, new, target, base, incoming, active)
+				):
+					# Never broaden the normal match for a move, addition or removal.
+					state = REGION_CORRECTION
+					actions.append(CORRECT)
 				elif matched or (not old and target and target.name == doc.address):
 					# A local selection made before the first remote ADR is an explicit conflict.
 					state = "modified" if matched else "conflict"
@@ -188,8 +220,11 @@ def apply(doc, review, items):
 			label = cstr(address.get("type"))
 			if action == CORRECT:
 				old = targets[item["key"]][0]
-				old.update(fields)
-				old.carddav_type = label
+				if item["state"] == REGION_CORRECTION:
+					old.state = fields["state"]
+				else:
+					old.update(fields)
+					old.carddav_type = label
 				old.save(ignore_permissions=True)
 				continue
 			new = pull.insert_address("Contact", doc.name, doc.full_name or doc.name, fields, label).name

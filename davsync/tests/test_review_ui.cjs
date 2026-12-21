@@ -132,3 +132,18 @@ test("country label review shows both nations without offering a move", async ()
 	assert.match(frappe.confirmation, /England.*United Kingdom.*Wales/);
 	assert.equal(calls[0].action, "Accept country label");
 });
+
+test("a county moved from country to region offers only an in-place correction", async () => {
+	const { frappe, frm, handlers, buttons, calls } = desk();
+	frappe.items = [{
+		slot: "home", state: "region correction", previous: [{ country: "Cheshire" }],
+		current: [{ country: "United Kingdom" }], incoming: [{ region: "Cheshire", country: "United Kingdom" }],
+		key: "home-key", actions: ["Keep Frappe", "Correct address"],
+	}];
+	await handlers["CardDAV Contact Change"](frm);
+	assert.deepEqual(Object.keys(buttons), ["Keep Frappe", "Correct address"]);
+	buttons["Correct address"]();
+	assert.match(frappe.confirmation, /Cheshire, United Kingdom/);
+	assert.equal(calls[0].action, "Correct address");
+	assert.equal(calls[0].revision, frm.doc.modified);
+});
