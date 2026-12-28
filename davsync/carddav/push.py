@@ -133,8 +133,21 @@ def on_address_update(doc, method=None) -> None:
 	before, after = owners(old), set() if trash else owners(doc)
 	# A link-only move does not edit the card of a remaining resident.
 	changed = old and any(old.get(k) != doc.get(k) for k in POSTAL_FIELDS)
-	for name in (before | after if changed else before ^ after):
+	for name in sorted(before | after if changed else before ^ after):
 		defer(name, "Address", doc.name, postal_state(old, name))
+		# Commit the normal pending signal with the Address. A lost Redis job or
+		# a pre-write failure must not hide an edit from the scheduled scan.
+		# Lock the Contact so a concurrent worker cannot acknowledge an older
+		# version after this transaction. Savepoint rollback restores the signal.
+		if not frappe.db.exists("Contact", name):
+			continue
+		person = frappe.get_doc("Contact", name, for_update=True)
+		if (not person.carddav_account or not person.carddav_href or person.archived
+				or person.exclude_from_address_book or not person.carddav_synced_at):
+			continue
+		settings = can_push(person.carddav_account)
+		if settings and is_visible(person, settings.owner_user):
+			store(person, {"carddav_synced_at": None})
 
 
 def log_failure(contact, exc):
@@ -364,15 +377,46 @@ def _run_push_all(account: str) -> None:
 
 
 
-def create_card(client, account, doc, href, card, text):
-	"""Create once, then reconcile the server-assigned identity."""
+def creation_values(text):
+	"""Compare exported fields independently of UID, folding, order and provider revision."""
+	card = vcard.parse(text)
+	props = vcard.parse_props(card.raw)
+	counts = Counter(prop.name for prop in props)
+	if any(counts[k] > 1 for k in ("FN", "N", "ORG", "TITLE", "BDAY", "NOTE", "PHOTO")):
+		raise CardDAVError("Ambiguous fields on the created card. Reconcile before retrying.")
+	values = policy.values(card)
+	# The CRM projection omits additional names, divisions, PO boxes and units.
+	# A provider may omit empty components but must not supply a different identity.
+	mapped = {"N": (0, 1, 3, 4), "ORG": (0,), "ADR": (2, 3, 4, 5, 6)}
+	values["extra_components"] = sorted(
+		(prop.name, index, vcard.unescape(part).strip())
+		for prop in props if prop.name in mapped
+		for index, part in enumerate(vcard.split_unescaped(prop.value, ";"))
+		if index not in mapped[prop.name] and part.strip()
+	)
+	values["kind"] = card.kind
+	values["emails"] = sorted((value.strip().casefold(), label.casefold()) for value, label in card.emails)
+	values["phones"] = sorted((phone_key(value), label.casefold()) for value, label in card.phones)
+	values["names"] = [" ".join(value.split()) for value in values["names"]]
+	return values
+
+
+def create_card(client, account, doc, href, card, text, *, inventory):
+	"""Create once, then reconcile a new provider identity against the approved book."""
+	uids = {uid for uid, _, _ in inventory.values()}
+	if client.member_key(href) in inventory or card.uid in uids:
+		raise CardDAVError("Proposed identity already exists. Review before exporting.")
+	verified_card(text, card.uid)
+	approved = creation_values(text)
 	intent = write_intent.reserve(
 		account, doc.name, card.uid, href
 	)
 
 	try:
-		location, _etag = client.put_card(href, text, None)
+		location, put_etag = client.put_card(href, text, None)
 		write_intent.record_location(intent, location)
+		if client.member_key(location) in inventory:
+			raise CardDAVError("Returned location already existed. Reconcile before retrying.")
 
 		remote_href, remote_etag, remote_text = (
 			client.reconcile_card(location)
@@ -382,7 +426,17 @@ def create_card(client, account, doc, href, card, text):
 		if not remote.uid or not remote_href:
 			raise CardDAVError("Missing identity on creation. Reconcile before retrying.")
 		verified_card(remote_text, remote.uid)
-		check_location(account, doc, remote_href)
+		if put_etag:
+			check_validator(put_etag)
+		if (remote.uid in uids or client.member_key(remote_href) in inventory
+				or (put_etag and put_etag != remote_etag) or creation_values(remote_text) != approved):
+			raise CardDAVError("Created card differs from the approved export. Reconcile before retrying.")
+		# The stored spelling may be absolute, relative or percent encoded.
+		locations = {client.member_key(h) for h in (location, remote_href)}
+		linked = frappe.db.get_values("Contact", {"carddav_account": account, "name": ["!=", doc.name],
+			"carddav_href": ["is", "set"]}, "carddav_href", pluck=True, for_update=True)
+		if any(client.member_key(path) in locations for path in linked):
+			raise CardDAVError("Returned location is already linked. Reconcile before retrying.")
 		if frappe.db.exists("Contact", {"carddav_account": account, "carddav_uid": remote.uid,
 				"name": ["!=", doc.name]}):
 			raise CardDAVError("Returned identity is already linked. Reconcile before retrying.")

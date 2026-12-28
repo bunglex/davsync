@@ -120,13 +120,14 @@ def pull(account: str, initial: bool = False) -> dict:
 	notes = []
 	with pull_flags(initial):
 		cards = client.multiget(todo) if todo else []
-		if managed and set(todo) != {h for h, _tag, _text in cards}:
+		if (len(cards) != len(todo) or {h for h, _, _ in cards} != set(todo)
+				or any(not tag or tag != etags[h] or not text.strip() for h, tag, text in cards)):
 			counts["failed"] += 1
 			notes.append(frappe._("Incomplete address book response. Retrying this batch."))
 			cards = []
 		for href, etag, text in cards:
 			counts[pull_one(account, href, etag or etags.get(href), text, initial, present)] += 1
-		if full and not initial:
+		if full and not initial and not counts["failed"]:
 			missing = {href for href, row in known.items() if href not in etags and not row.archived}
 			if is_mass_archive(len(missing), sum(1 for row in known.values() if not row.archived)):
 				notes.append(
@@ -135,7 +136,7 @@ def pull(account: str, initial: bool = False) -> dict:
 			else:
 				gone |= missing
 		# A failed download may be the new location of a supposedly deleted contact.
-		if managed and counts["failed"]:
+		if counts["failed"]:
 			gone.clear()
 		for href in gone:
 			counts["archived"] += archive_href(account, href)

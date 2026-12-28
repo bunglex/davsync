@@ -22,11 +22,14 @@ class TestProtectedCreation(TestCase):
 		exists = patch.object(push.frappe.db, "exists", return_value=False)
 		self.exists = exists.start()
 		self.addCleanup(exists.stop)
+		self.enterContext(patch.object(push.frappe.db, "get_values", return_value=[]))
 		self.client = Mock()
+		self.client.member_key.side_effect = lambda path: path
 		self.doc = Mock(name="contact")
 		self.doc.name = "contact-1"
 		self.doc.address = None
-		self.card = vcard.Card(uid="provisional")
+		self.text = REMOTE.replace("ActualUID", "provisional")
+		self.card = vcard.parse(self.text)
 		self.client.put_card.return_value = LOCATION, ""
 		self.client.reconcile_card.return_value = (
 			CANONICAL, '"actual"', REMOTE
@@ -43,7 +46,7 @@ class TestProtectedCreation(TestCase):
 	def create(self):
 		return push.create_card(
 			self.client, "account", self.doc,
-			HREF, self.card, "test"
+			HREF, self.card, self.text, inventory={}
 		)
 
 	def test_actual_remote_identity_is_stored(self):
@@ -91,7 +94,7 @@ class TestProtectedCreation(TestCase):
 	def test_creation_404_keeps_reservation_and_never_replays(self):
 		self.client.put_card.side_effect = ResourceNotFound()
 		self.assertRaises(ResourceNotFound, self.create)
-		self.client.put_card.assert_called_once_with(HREF, "test", None)
+		self.client.put_card.assert_called_once_with(HREF, self.text, None)
 		self.client.reconcile_card.assert_not_called()
 		self.write_intent.mark_uncertain.assert_called_once()
 		self.write_intent.complete.assert_not_called()

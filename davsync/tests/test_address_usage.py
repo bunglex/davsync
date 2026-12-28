@@ -151,7 +151,16 @@ class TestAddressUsage(PolicyCase):
 		doc = self.start(HOME)
 		frappe.db.set_value("Address", doc.address, dict(address_type="Shipping", is_shipping_address=1))
 		self.edit("99 Example", "100 Example")
-		self.protected_move(doc)
+		old = doc.address
+		review = self.row()
+		for item in policy.address_options(review.name, str(review.modified))["items"]:
+			self.assertFalse(item.get("target"))
+			self.assertFalse({"Record move", "Correct address"} & set(item["actions"]))
+		for action in ("Record move", "Correct address"):
+			self.assertRaises(frappe.ValidationError, self.decide, action)
+		self.assertEqual(doc.reload().address, old)
+		self.assertFalse(frappe.get_doc("Address", old).disabled)
+		self.assertEqual(review.reload().status, "Pending")
 
 	def test_add_to_shared_then_add_again(self):
 		doc = self.start(HOME)

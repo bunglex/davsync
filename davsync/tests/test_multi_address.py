@@ -342,3 +342,44 @@ class TestMultipleAddresses(PolicyCase):
 		self.assertRaises(frappe.ValidationError, self.decide, "Correct address")
 		self.assertTrue(all("Record move" not in item["actions"] for item in self.options()))
 		self.assertEqual(policy.active_addresses(doc.name), [doc.address])
+
+	def test_first_home_preserves_indirect_billing(self):
+		doc = self.start()
+		bill = frappe.get_doc(doctype="Address", address_title=tag(), address_type="Billing",
+			address_line1="8 Accounts Road", city="Chester", country="United Kingdom").insert()
+		frappe.db.set_value("Contact", doc.name, "address", bill.name)
+		self.edit("END:VCARD", HOME + "\r\nEND:VCARD")
+		self.decide("Add address")
+		self.assertEqual(doc.reload().address, bill.name)
+
+	def test_shipping_is_never_a_personal_target(self):
+		from davsync.carddav import address_review
+
+		doc = self.start(OTHER)
+		self.edit("70 Other", "74 Other")
+		[item] = self.options()
+		item["decision"] = address_review.MOVE
+		frappe.db.set_value("Contact", doc.name, "address", None)
+		doc.reload()
+		frappe.db.set_value("Address", item["target"], {"address_type": "Shipping", "carddav_type": ""})
+		incoming = vcard.parse(FakeServer.cards[self.href][1]).addresses
+		self.assertFalse(any(i["target"] for i in address_review.plan(doc, incoming)))
+		self.assertRaises(frappe.ValidationError, address_review.check_target, doc, item)
+
+	def test_first_home_with_no_preference(self):
+		doc = self.start()
+		self.edit("END:VCARD", HOME + "\r\nEND:VCARD")
+		self.decide("Add address")
+		self.assertEqual(doc.reload().address, self.rows(doc)["home"])
+
+	def test_locked_target_rechecks_personal_slot_and_commercial_role(self):
+		from davsync.carddav import address_review
+
+		doc = self.start(HOME)
+		self.edit("30 Test", "35 Test")
+		[item] = self.options()
+		for kind, label in (("Billing", "home"), ("Shipping", ""), ("Office", "work")):
+			frappe.db.set_value("Address", item["target"], {"address_type": kind, "carddav_type": label})
+			for action in (address_review.CORRECT, address_review.MOVE):
+				with self.subTest(kind=kind, action=action), self.assertRaises(frappe.ValidationError):
+					address_review.check_target(doc, dict(item, decision=action))

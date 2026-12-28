@@ -149,6 +149,44 @@ class ContactSyncCase(IntegrationTestCase):
 
 
 class TestPull(ContactSyncCase):
+	def test_partial_multistatus_precedes_any_absence_decision(self):
+		from davsync.tests.test_carddav_client import entry, multistatus
+
+		href = self.card("Original", "Person")
+		self.pull()
+		doc = self.contact_at(href)
+		frappe.db.set_value("CardDAV Account", self.account, "sync_token", "prior")
+		client = CardDAVClient(self.account)
+		root = entry(BOOK_PATH, "<d:resourcetype><d:collection/></d:resourcetype>")
+		for initial in (False, True):
+			reply = multistatus(root, entry(href, "", "403 Denied"), token="advanced") if initial else (
+				multistatus(entry(href, "", "403 Denied"), token="advanced"))
+			with (
+				self.subTest(initial=initial),
+				patch.object(pull, "CardDAVClient", return_value=client),
+				patch.object(client, "request", return_value=reply),
+				patch.object(pull, "archive_href") as archive,
+			):
+				self.assertRaises(CardDAVError, self.pull, initial)
+				archive.assert_not_called()
+				self.assertFalse(doc.reload().archived)
+				self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "sync_token"), "prior")
+
+	def test_partial_download_never_archives_or_advances(self):
+		original = self.card("Old", "Person")
+		self.pull()
+		doc = self.contact_at(original)
+		del FakeServer.cards[original]
+		path = self.card("New", "Person")
+		FakeServer.full = True
+		frappe.db.set_value("CardDAV Account", self.account, "sync_token", "prior")
+		card = (path, *FakeServer.cards[path])
+		for batch in ([], [card, card], [(path, '"changed"', card[2])], [(path, "", card[2])]):
+			with self.subTest(size=len(batch)), patch.object(FakeServer, "multiget", return_value=batch):
+				self.assertTrue(self.pull()["failed"])
+				self.assertFalse(doc.reload().archived)
+				self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "sync_token"), "prior")
+
 	def test_new_card_creates_contact_owned_by_account_owner(self):
 		email = f"erika-{tag()}@example.test"
 		href = self.card(

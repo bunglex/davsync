@@ -150,7 +150,9 @@ class TestCardDAVClient(IntegrationTestCase):
 			entry(f"{BOOK_PATH}a.vcf", f'<d:getetag>"e1"</d:getetag>{data}'), gone(f"{BOOK_PATH}b.vcf")
 		)
 		with self.patched([response]):
-			result = self.client.multiget([f"{BOOK_PATH}a.vcf", f"{BOOK_PATH}b.vcf"])
+			self.assertRaises(CardDAVError, self.client.multiget, [f"{BOOK_PATH}a.vcf", f"{BOOK_PATH}b.vcf"])
+		with self.patched([multistatus(entry(f"{BOOK_PATH}a.vcf", f'<d:getetag>"e1"</d:getetag>{data}'))]):
+			result = self.client.multiget([f"{BOOK_PATH}a.vcf"])
 		self.assertEqual(result, [(f"{BOOK_PATH}a.vcf", '"e1"', "BEGIN:VCARD\nFN:A\nEND:VCARD\n")])
 
 	def test_put_sends_if_match_and_returns_etag(self):
@@ -251,3 +253,82 @@ class TestCardDAVClient(IntegrationTestCase):
 			with self.assertRaises(CardDAVError) as ctx:
 				self.client.put(f"{BOOK_PATH}a.vcf", "x", '"e"')
 		self.assertNotIn(PASSWORD, str(ctx.exception))
+
+	def test_partial_inventory(self):
+		path = BOOK_PATH + "a.vcf"
+		valid = entry(path, '<d:getetag>"one"</d:getetag>')
+		for parts in (
+			(entry(path, "", "403 Forbidden"),), (entry(path),), (valid, valid),
+			(valid, valid.replace("a.vcf", "%61.vcf")), (entry("", "<d:getetag>x</d:getetag>"),),
+			(valid.replace("HTTP/1.1", "bad"),), (gone(path),),
+			(valid.replace("</d:href>", "</d:href><d:href>b</d:href>"),),
+			(entry(path, "<d:getetag>*</d:getetag>"),),
+		):
+			with self.subTest(parts=parts), self.patched([multistatus(*parts)]):
+				self.assertRaises(CardDAVError, self.client.list_all)
+		for response in (FakeResponse("<bad/>"), multistatus(), FakeResponse("<broken")):
+			with self.patched([response]):
+				self.assertRaises(CardDAVError, self.client.list_all)
+
+	def test_optional_and_empty(self):
+		root = entry(BOOK_PATH, "<d:resourcetype><d:collection/></d:resourcetype>")
+		optional = "<d:propstat><d:prop><d:sync-token/></d:prop><d:status>HTTP/1.1 404 Missing</d:status></d:propstat>"
+		with self.patched([multistatus(root.replace("</d:response>", optional + "</d:response>"))]):
+			self.assertEqual(self.client.list_all(), ([], [], "", True))
+		card = entry(BOOK_PATH + "a.vcf", "<d:getetag>x</d:getetag>")
+		with self.patched([multistatus(root, card.replace("</d:response>", optional + "</d:response>"))]):
+			self.assertEqual(self.client.list_all(), ([(BOOK_PATH + "a.vcf", "x")], [], "", True))
+
+	def test_empty_book_requires_a_valid_collection(self):
+		root = entry(BOOK_PATH, "<d:resourcetype><d:collection/></d:resourcetype>")
+		for invalid in (root.replace("d:collection", "d:principal"),
+				root.replace(BOOK_PATH, BOOK_PATH + "extra/../")):
+			with self.subTest(root=invalid), self.patched([multistatus(invalid)]):
+				self.assertRaises(CardDAVError, self.client.list_all)
+
+	def test_partial_delta_and_multiget(self):
+		path = BOOK_PATH + "a.vcf"
+		data = entry(path, "<d:getetag>x</d:getetag><card:address-data>BEGIN:VCARD\nFN:A\nEND:VCARD</card:address-data>")
+		for parts in ((), (data, data), (entry(path),), (entry(path, "", "403 Denied"),)):
+			with self.subTest(parts=parts), self.patched([multistatus(*parts)]):
+				self.assertRaises(CardDAVError, self.client.multiget, [path])
+			if parts:
+				with self.subTest(delta=parts), self.patched([multistatus(*parts, token="next")]):
+					self.assertRaises(CardDAVError, self.client.sync, "last")
+
+	def test_bad_root_and_failed_required_property(self):
+		root = entry(BOOK_PATH, "<d:resourcetype><d:collection/></d:resourcetype>")
+		path = BOOK_PATH + "one.vcf"
+		valid = entry(path, "<d:getetag>x</d:getetag>")
+		for member in (valid.replace("d:response", "card:response"),
+				valid.replace(">x<", ">x<d:bad/><"), valid.replace("one.vcf", "../contacts/one.vcf"),
+				valid.replace("one.vcf", "x%2Fone.vcf"), valid.replace("one.vcf", "one%ZZ.vcf")):
+			with self.subTest(member=member), self.patched([multistatus(root, member)]):
+				self.assertRaises(CardDAVError, self.client.list_all)
+
+	def test_delta_rejects_missing_token_and_mixed_deletion(self):
+		path = BOOK_PATH + "a.vcf"
+		for response in (multistatus(gone(path)),
+				multistatus(gone(path), entry(path, "<d:getetag>x</d:getetag>"), token="next"),
+				multistatus(gone(path).replace("404", "403"), token="next")):
+			with self.patched([response]):
+				self.assertRaises(CardDAVError, self.client.sync, "old")
+
+	def test_missing_required_card_data_cannot_hide_a_partial_response(self):
+		path = BOOK_PATH + "a.vcf"
+		for data in ("", "not a card", "BEGIN:VCARD\nUID:one", "BEGIN:VCARD\nEND:VCARD\nBEGIN:VCARD\nEND:VCARD"):
+			response = multistatus(entry(path, "<d:getetag>x</d:getetag><card:address-data>"
+				+ data + "</card:address-data>"))
+			with self.subTest(data=data), self.patched([response]):
+				self.assertRaises(CardDAVError, self.client.multiget, [path])
+
+	def test_malformed_scalar_cannot_authorise_a_deletion(self):
+		path = BOOK_PATH + "a.vcf"
+		for reply in (
+			multistatus(gone(path).replace("</d:status>", "<d:error/></d:status>"), token="next"),
+			multistatus(gone(path), token="next<d:error/>"),
+			multistatus(gone(path.replace("a.vcf", "a%00.vcf")), token="next"),
+			multistatus(gone(path.replace("a.vcf", "a%FF.vcf")), token="next"),
+		):
+			with self.subTest(reply=reply.content), self.patched([reply]):
+				self.assertRaises(CardDAVError, self.client.sync, "old")

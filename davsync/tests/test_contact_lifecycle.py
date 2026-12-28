@@ -8,7 +8,7 @@ import frappe
 from davsync.carddav import push, single, write_intent
 from davsync.carddav.client import CardDAVError
 from davsync.tests.helpers import make_carddav_account, make_contact, tag
-from davsync.tests.test_contacts import BOOK, FakeServer
+from davsync.tests.test_contacts import BOOK, BOOK_PATH, FakeServer
 
 
 class TestContactLifecycle(unittest.TestCase):
@@ -194,7 +194,7 @@ class TestContactLifecycle(unittest.TestCase):
 		name = self.person.name
 		card = push.card_from_contact(self.person)
 		card.uid = tag()
-		FakeServer.cards["/contacts/other.vcf"] = ('"other"', push.vcard.render(card, ""))
+		FakeServer.cards[BOOK_PATH + "other.vcf"] = ('"other"', push.vcard.render(card, ""))
 		self.assertRaisesRegex(single.Stop, "duplicate", single.first_export, self.account, name)
 		FakeServer.cards.clear()
 		code = single.first_export(self.account, name).split()[-1]
@@ -206,3 +206,172 @@ class TestContactLifecycle(unittest.TestCase):
 		push.run_push(name)
 		self.assertEqual(len(FakeServer.calls), 1)
 		self.assertFalse(self.person.reload().carddav_href)
+
+	def test_address_retry_survives_lost_job(self):
+		self.export()
+		doc = self.person
+		modified = doc.modified
+		address = frappe.get_doc(doctype="Address", address_title=tag(), address_type="Personal",
+			address_line1="17 New Road", city="Chester", country="United Kingdom",
+			links=[dict(link_doctype="Contact", link_name=doc.name)]).insert()
+		frappe.db.commit()
+		push.run_push(doc.name)
+		before = len(FakeServer.calls)
+		address.address_line1 = "18 New Road"
+		address.save()
+		frappe.db.commit()
+		with patch.object(FakeServer, "read_update_target", side_effect=TimeoutError):
+			push.run_push(doc.name)
+		frappe.db.commit()  # End the failed worker transaction before the scheduled retry.
+		self.assertNotIn(doc.name, push.pending_contacts(self.account, "Administrator"))
+		for key in (push.failed_key, push.dirty_key):
+			frappe.cache.delete_value(key(doc.name))
+		self.assertEqual(doc.reload().modified, modified)
+		self.assertIn(doc.name, push.pending_contacts(self.account, "Administrator"))
+		push.push_pending(self.account)
+		push.push_pending(self.account)
+		self.assertEqual(len(FakeServer.calls), before + 1)
+		self.assertIn("18 New Road", doc.reload().carddav_raw)
+
+	def test_existing_location_or_uid_cannot_be_adopted(self):
+		from davsync.tests.test_contacts import vcf
+
+		existing = BOOK_PATH + "unrelated.vcf"
+		FakeServer.cards[existing] = ('"old"', vcf("other", "Another", "Person"))
+		with patch.object(FakeServer, "put_card", return_value=(existing, '"old"')):
+			self.assertRaises(CardDAVError, self.export)
+		self.assertTrue(write_intent.has_unresolved(self.account))
+		self.assertFalse(self.person.reload().carddav_href)
+
+	def test_mismatched_validator(self):
+		def put(server, href, text, etag):
+			server.put(href, text, etag)
+			return href, '"wrong"'
+
+		with patch.object(FakeServer, "put_card", put):
+			self.assertRaises(CardDAVError, self.export)
+		self.assertTrue(write_intent.has_unresolved(self.account))
+
+	def test_wrong_content_at_new_location(self):
+		def put(server, href, text, etag):
+			return href, server.put(href, text.replace("Local", "Stranger"), etag)
+
+		with patch.object(FakeServer, "put_card", put):
+			self.assertRaises(CardDAVError, self.export)
+		self.assertTrue(write_intent.has_unresolved(self.account))
+
+	def test_server_assigns_identity(self):
+		def put(server, href, text, etag):
+			target = BOOK_PATH + "assigned.vcf"
+			text = text.replace(push.vcard.parse(text).uid, "assigned").replace("\r\n", "\n")
+			return target, server.put(target, text, etag)
+
+		with patch.object(FakeServer, "put_card", put):
+			self.export()
+		self.assertEqual(self.person.carddav_uid, "assigned")
+
+	def test_existing_uid_at_fresh_location(self):
+		from davsync.tests.test_contacts import vcf
+
+		FakeServer.cards[BOOK_PATH + "other.vcf"] = ('"old"', vcf("other", "Another", "Person"))
+
+		def put(server, href, text, etag):
+			return href, server.put(href, text.replace(push.vcard.parse(text).uid, "other"), etag)
+
+		with patch.object(FakeServer, "put_card", put):
+			self.assertRaises(CardDAVError, self.export)
+		self.assertTrue(write_intent.has_unresolved(self.account))
+
+	def test_first_export_commit_failure(self):
+		commit = frappe.db.commit
+
+		def fail_after_put():
+			if FakeServer.calls:
+				raise RuntimeError("commit unavailable")
+			commit()
+
+		with patch.object(frappe.db, "commit", fail_after_put):
+			self.assertRaises(RuntimeError, self.export)
+		self.assertTrue(write_intent.has_unresolved(self.account))
+		self.assertFalse(self.person.reload().carddav_href)
+		self.assertRaises(CardDAVError, self.export)
+		self.assertEqual(len(FakeServer.calls), 1)
+
+	def test_first_export_timeout(self):
+		def timeout(server, href, text, etag):
+			server.put(href, text, etag)
+			raise TimeoutError
+
+		with patch.object(FakeServer, "put_card", timeout):
+			self.assertRaises(TimeoutError, self.export)
+		self.assertTrue(write_intent.has_unresolved(self.account))
+		self.assertRaises(CardDAVError, self.export)
+		self.assertEqual(len(FakeServer.calls), 1)
+
+	def test_inventory_is_part_of_approval_even_if_provider_reuses_etag(self):
+		from davsync.tests.test_contacts import vcf
+
+		path = BOOK_PATH + "other.vcf"
+		FakeServer.cards[path] = ('"same"', vcf("other", "Other", "Person"))
+		code = single.first_export(self.account, self.person.name).split()[-1]
+		FakeServer.cards[path] = ('"same"', vcf("other", "Changed", "Person"))
+		self.assertRaises(single.Stop, single.first_export, self.account, self.person.name, approve=code)
+		self.assertFalse(FakeServer.calls)
+
+	def test_first_export_rejects_partial_book(self):
+		from davsync.tests.test_carddav_client import entry, multistatus
+		from davsync.carddav.client import CardDAVClient
+
+		client = CardDAVClient(self.account)
+		partial = multistatus(entry(BOOK_PATH, "<d:resourcetype><d:collection/></d:resourcetype>"),
+			entry(BOOK_PATH + "restricted.vcf", "", "403 Denied"))
+		with patch.object(push, "CardDAVClient", return_value=client), patch.object(
+				client, "request", return_value=partial), patch.object(client, "put_card") as put:
+			self.assertRaises(CardDAVError, self.export)
+			put.assert_not_called()
+		self.assertFalse(write_intent.has_unresolved(self.account))
+
+	def test_canonical_alias_linked_to_another_contact(self):
+		another = make_contact("Elsewhere", tag())
+		frappe.db.set_value("Contact", another.name, {
+			"carddav_account": self.account, "carddav_href": BOOK + "%61ssigned.vcf", "carddav_uid": tag(),
+		})
+		frappe.db.commit()
+
+		def put(server, href, text, etag):
+			target = BOOK_PATH + "assigned.vcf"
+			return target, server.put(target, text, etag)
+
+		with patch.object(FakeServer, "put_card", put):
+			self.assertRaises(CardDAVError, self.export)
+		self.assertTrue(write_intent.has_unresolved(self.account))
+		self.assertFalse(self.person.reload().carddav_href)
+
+	def test_repeated_name_cannot_hide_an_unrelated_card(self):
+		def put(server, href, text, etag):
+			text = text.replace("BEGIN:VCARD", "BEGIN:VCARD\r\nFN:Another Person")
+			return href, server.put(href, text, etag)
+
+		with patch.object(FakeServer, "put_card", put):
+			self.assertRaises(CardDAVError, self.export)
+		self.assertTrue(write_intent.has_unresolved(self.account))
+
+	def test_first_export_rejects_unapproved_structured_content(self):
+		def put(server, href, text, etag):
+			# A different additional name is invisible to the Contact field mapping.
+			changed = text.replace(";Local;", ";Local;Another")
+			self.assertNotEqual(text, changed)
+			return href, server.put(href, changed, etag)
+
+		with patch.object(FakeServer, "put_card", put):
+			self.assertRaises(CardDAVError, self.export)
+		self.assertFalse(self.person.reload().carddav_href)
+		self.assertTrue(write_intent.has_unresolved(self.account))
+
+	def test_creation_comparison_preserves_unit_and_allows_formatting(self):
+		raw = ("BEGIN:VCARD\nVERSION:3.0\nUID:original\nN:Test;Local;;;\nFN:Local Test\n"
+			"TEL;TYPE=WORK:+44 20 7946 0123\nADR;TYPE=HOME:;;2 Test Road;Chester;;CH1 1AA;GB\nEND:VCARD")
+		expected = push.creation_values(raw)
+		normal = raw.replace("original", "assigned").replace("+44 20 7946 0123", "tel:+442079460123")
+		self.assertEqual(expected, push.creation_values(normal.replace("\n", "\r\n")))
+		self.assertNotEqual(expected, push.creation_values(raw.replace(";;2 Test Road", ";Unit B;2 Test Road")))

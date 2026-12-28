@@ -60,11 +60,12 @@ def expect_street(doc, rows, text, expectation):
 		row.name
 		for row in rows
 		if not row.disabled
+		and row.address_type not in ("Billing", "Shipping")
 		and address_review.slot(row.carddav_type or push.ADDRESS_LABELS.get(row.address_type)) == role
 	]
 	if len(targets) != 1:
 		raise Stop("Expected one current local address for this role.")
-	address_review.check_target(doc, {"decision": address_review.CORRECT, "target": targets[0]})
+	address_review.check_target(doc, {"decision": address_review.CORRECT, "target": targets[0], "slot": role})
 	prop = matches[0]
 	parts = vcard.split_unescaped(prop.value, ";")
 	if len(parts) < 3 or vcard.unescape(parts[2]) != before or before == after:
@@ -189,11 +190,17 @@ def first_export(account, contact, *, approve=None):
 		cards = client.multiget(sorted(paths)) if paths else []
 		if not full or len(cards) != len(listed) or {(h, t) for h, t, _ in cards} != set(listed):
 			raise Stop("Incomplete address book. Pull and review before exporting.")
-		for _, _, raw in cards:
+		inventory = {}
+		uids = set()
+		for path, tag, raw in cards:
+			check_validator(tag)
+			key = client.member_key(path)
 			remote = vcard.plain_card(vcard.parse(raw))
-			if not remote.uid:
+			if not remote.uid or remote.uid in uids or key in inventory:
 				raise Stop("Review the existing address book identities first.")
 			push.verified_card(raw, remote.uid)
+			inventory[key] = (remote.uid, tag, push.proposal_hash(raw))
+			uids.add(remote.uid)
 			if ((card.given.casefold(), card.family.casefold()) == (remote.given.casefold(), remote.family.casefold())
 					or {push.email_key(v) for v, _ in remote.emails} & {push.email_key(v) for v, _ in card.emails}
 					or {push.phone_key(v) for v, _ in remote.phones} & {push.phone_key(v) for v, _ in card.phones}):
@@ -203,13 +210,13 @@ def first_export(account, contact, *, approve=None):
 		card.uid = "PREVIEW"
 		code = policy.digest(json.dumps([frappe.local.site, account, settings.modified, settings.owner_user,
 			settings.address_book_url, settings.server_url, settings.username, contact, doc.owner, doc.modified,
-			rows, policy.values(card), push.proposal_hash(vcard.render(card, "")), sorted(listed)], default=str, sort_keys=True))
+			rows, policy.values(card), push.proposal_hash(vcard.render(card, "")), inventory], default=str, sort_keys=True))
 		if approve is None:
 			return f"Preview only. First export of {contact} to {account}. Approval code: {code}"
 		if approve != code:
 			raise Stop("Review the current Contact and destination again.")
 		card.uid = str(uuid.uuid4()).upper()
 		href = f"{push.book_path(settings.address_book_url)}{card.uid}.vcf"
-		push.create_card(client, account, doc, href, card, vcard.render(card, ""))
+		push.create_card(client, account, doc, href, card, vcard.render(card, ""), inventory=inventory)
 	verify_committed(doc)
 	return "Created. Remote read-back and committed identity verified."
