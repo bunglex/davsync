@@ -54,10 +54,10 @@ Restrict System Manager access and protect backups accordingly.
 | Record move | Create a new Address and switch the selection only if the old location was selected. Preserve the former location and link. |
 | Remove address | End this Contact’s current use of the location. Keep its history. Clear the selection if this was the selected Address. |
 | Add address | Keep all current addresses and the existing selection. Select the new one only for a first address. |
-| Keep locally | After a confirmed remote deletion, unlink and exclude the Contact from export. |
+| Keep locally | After a confirmed remote deletion, exclude the Contact and retain its identity without an actionable ETag. |
 | Archive | After a confirmed remote deletion, archive the Contact in Frappe. |
 | Restore and review | Reactivate the archived or excluded Contact. Review its incoming fields in a second step. |
-| Keep inactive | Leave the local Contact inactive, unlink it and ignore this remote UID. The remote card remains in place. |
+| Keep inactive | Keep the link inactive and ignore this remote UID. The remote card remains in place. |
 | Create separately | Import a potential duplicate as a distinct Contact. |
 | Ignore | Skip that UID on subsequent imports for this account. |
 
@@ -238,7 +238,7 @@ If the remote version changed, sync again before deciding.
 
 Possible duplicates use email and adapter-linked name matching. There is no automatic merge
 or interactive linking to an existing Contact. Manage ambiguous matches manually. Local archiving and
-exclusion retain their normal outgoing deletion behaviour.
+exclusion preserve remote cards. See [contact lifecycle](contact-lifecycle.md).
 
 ## Check for stale selections
 

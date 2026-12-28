@@ -1,0 +1,32 @@
+# Contact lifecycle and first export
+
+Development behaviour on the 0.5.0 contact-authority branch. No existing accounts or data need conversion. Confirm capabilities from the running code because the version number alone is insufficient.
+
+## Local decisions
+
+Archive retires a Contact. Exclude pauses its sync. Clear each flag separately to resume eligible work. Both preserve identity and accepted data. A change of owner or visibility suspends an ineligible push. A linked or unsettled Contact cannot be trashed. Use normal Frappe permissions and document saves. Keep reviews and intents until reconciled. A missing or stale ETag cannot authorise replacement. A reviewed remote absence invalidates the old ETag. Restoration cannot create a replacement card automatically.
+
+There is no remote contact deletion operation. Obsolete delete jobs stop without transport. The contact transport also rejects DELETE. Calendar event management retains its independent controls. Treat uncertain deletions from older workers as incidents. Stop writes, inspect a fresh listing and the exact UID, href, ETag and accepted card, then review the provider's recovery options. Never replay the deletion.
+
+The independent limit reserves at most 20 attempts per account per hour. Attempt 21 switches push off using a separate MariaDB transaction. The Redis counter expires independently. A rollback, stale worker settings or counter expiry cannot re-enable push. This is defence in depth for a future authorised path. Ordinary local operations consume zero reservations. Only an authorised account administrator should consider re-enabling push after stopping workers, checking logs and queued jobs, resolving intents, inspecting the book and confirming the cause. Do not reset the counter to resume work.
+
+## Creating one card
+
+A Contact save, Address save, scheduled scan or manual batch can only update an existing link. Pulls can still import or review provider records. The existing [single update](single-contact-update.md) with push disabled remains separate.
+
+For a first export an administrator must run the bench command on one explicit site with one exact account and one exact Contact. Use the site's normal bench wrapper. The following describes an operator procedure for a separately authorised environment. A preview reads the address book.
+
+1. Check the intended destination, complete the initial pull and resolve pending writes and possible duplicates. Confirm that push is enabled and the active Contact is visible to that account.
+2. Preview with `davsync-push-one --first-export --account <account> --contact <contact>`. Review the Contact, address roles and destination. The approval digest covers the current proposal, local versions, account and listing.
+3. For an authorised export only, repeat those arguments with `--approve <digest>`. The command rechecks everything under the account lock. It reserves an intent before a conditional create, checks the server-assigned identity and reads committed state separately. Incomplete listings, identity remnants and ambiguous matches stop the operation.
+4. For an uncertain result inspect the intent and remote identity read-only. A matching name alone cannot resolve an identity. Never retry an unresolved create or update. See [update recovery](carddav-update-recovery.md).
+
+Full listing review costs provider reads. A remote edit can still race a listing. Require provider-specific acceptance testing before enabling a book.
+
+## Addresses and installation
+
+Only current direct Personal, Office and Other associations supply personal ADR entries. WORK and BUSINESS use the same slot. PREF alone and an untyped ADR use Other. Preserve unfamiliar labels and hold ambiguous edits. Billing and Shipping remain separate. If an accepted ADR would be lost through a commercial classification, compare the accepted vCard, active links and provider version before allowing a change. Do not silently retag a shared Address.
+
+A local move records an exact former association in the existing change history without provider data. Callers must check local eligibility and versions, attach the replacement, record the move and save the preference in one transaction. Ordinary Address edits compare affected owners before and after commit. Rollback discards callbacks. A worker rechecks eligibility and the accepted version before writing.
+
+Stop schedulers and workers before upgrading. Snapshot database, files, pending preferences, reviews, intents and queues. Inspect pre-existing jobs. Load the connector on every worker before enabling dependent features. Check the imported path and run simulated transactions on a separate restored copy. Restore matching application versions, data and settings together if rollback is needed. Keep older workers stopped until old jobs, new history and any remote outcomes are reconciled. A database restore cannot undo a remote write.

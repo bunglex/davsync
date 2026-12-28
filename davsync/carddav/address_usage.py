@@ -124,3 +124,10 @@ def inspect_links(address, doctype, name, *, moving=False):
 		return own[0], True
 	contact = name if doctype == "Contact" else None
 	return own[0], referenced(address, contact, correcting=not moving)
+
+
+def commercial_preference(name):
+	"""Commercial preferences are not evidence of a personal ADR role."""
+	return bool(name and frappe.db.get_value("Address", {
+		"name": name, "disabled": 0, "address_type": "Billing",
+	}, for_update=True))

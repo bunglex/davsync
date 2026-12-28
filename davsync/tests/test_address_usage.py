@@ -124,10 +124,11 @@ class TestAddressUsage(PolicyCase):
 		self.assertEqual(policy.active_addresses(other.name), [old])
 		with (
 			patch.object(push, "push_accounts", return_value=[self.account]),
-			patch.object(push, "enqueue_push") as enqueue,
+			patch.object(push, "defer") as enqueue,
 		):
 			push.on_address_update(frappe.get_doc("Address", old))
-			enqueue.assert_called_once_with(other.name)
+			enqueue.assert_called_once()
+			self.assertEqual(enqueue.call_args.args[0], other.name)
 		self.href = other_href
 		self.edit("END:VCARD", HOME.replace("99 Example", "101 Example") + "\r\nEND:VCARD")
 		self.assertRaises(frappe.ValidationError, self.decide, "Correct address")
@@ -211,7 +212,7 @@ class TestAddressUsage(PolicyCase):
 		self.share(old, "User", self.owner)
 		self.edit("TITLE:Original", "TITLE:New", False)
 		self.edit("99 Example", "100 Example")
-		with patch.object(push, "enqueue_push") as enqueue:
+		with patch.object(push, "defer") as enqueue:
 			self.assertRaises(frappe.ValidationError, self.decide, "Correct address")
 			self.assertEqual(doc.reload().designation, "Original")
 			self.assertEqual(self.decide("Record move"), "Resolved")

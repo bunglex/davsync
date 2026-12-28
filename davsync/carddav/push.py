@@ -1,14 +1,13 @@
 import hashlib
 import json
 import re
-import uuid
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from itertools import islice
 from urllib.parse import urlparse
 
 import frappe
-from frappe.utils import add_to_date, cstr, now_datetime, validate_email_address
+from frappe.utils import cstr, now_datetime, validate_email_address
 from frappe.utils.background_jobs import is_job_enqueued
 
 from davsync.carddav import address_usage, policy, pull, vcard, write_intent
@@ -16,7 +15,6 @@ from davsync.carddav.adapter import get_adapter
 from davsync.carddav.client import (
 	CardDAVClient,
 	CardDAVError,
-	PreconditionFailed,
 	ResourceNotFound,
 	TransportError,
 	check_validator,
@@ -28,7 +26,6 @@ ADDRESS_LABELS = {"Personal": "home", "Office": "work"}
 BIRTHDAY = re.compile(r"\d{4}-\d{2}-\d{2}|--\d{2}-\d{2}")
 JOB = "davsync.carddav.push"
 FAILED_BACKOFF_SECONDS = 3600
-NEW_CONTACT_DELAY_MINUTES = 10
 MASS_DELETE_COUNT = 20
 MASS_DELETE_WINDOW_SECONDS = 3600
 UNLINK_FIELDS = ("carddav_account", "carddav_href", "carddav_etag", "carddav_raw", "carddav_uid")
@@ -55,59 +52,89 @@ def push_accounts():
 	)
 
 
+LOCAL_LIFECYCLE = True
+POSTAL_FIELDS = ("address_line1", "address_line2", "city", "state", "pincode", "country",
+	"address_type", "carddav_type", "disabled")
+
+
 def enqueue_contact_push(doc, method=None) -> None:
-	if frappe.flags.in_carddav_pull:
-		return
 	if method == "on_trash":
-		if doc.carddav_account and write_intent.pending_update(doc.name):
-			frappe.throw(frappe._("Reconcile the pending CardDAV update before deleting this contact."))
-		if (
-			doc.carddav_account
-			and policy.enabled(doc.carddav_account)
-			and policy.held(doc.carddav_account, doc.name)
-		):
-			frappe.throw(frappe._("Resolve pending CardDAV changes before deleting this contact."))
-		enqueue_delete(doc)
-	elif push_accounts():
+		if (any(doc.get(k) for k in UNLINK_FIELDS)
+				or frappe.db.exists(write_intent.DOCTYPE, {"contact_name": doc.name})
+				or write_intent.pending_update(doc.name)
+				or policy.held(None, doc.name, linked=False)):
+			frappe.throw(frappe._("Retain this Contact and its sync history. Archive it locally instead."))
+		return
+	if frappe.flags.in_carddav_pull or not doc.carddav_account or not doc.carddav_href:
+		return
+	if not (doc.archived or doc.exclude_from_address_book):
 		enqueue_push(doc.name)
 
 
 def enqueue_push(contact):
-	frappe.db.after_commit.add(lambda: frappe.cache.set_value(dirty_key(contact), 1, expires_in_sec=3600))
-	frappe.enqueue(
-		f"{JOB}.run_push",
-		queue="short",
-		job_id=push_job(contact),
-		deduplicate=True,
-		enqueue_after_commit=True,
-		contact=contact,
-	)
+	"""Collect once per transaction. Verify the saved version even after savepoint rollback."""
+	defer(contact, "Contact", contact, frappe.db.get_value("Contact", contact, "modified"))
 
 
-def enqueue_delete(doc):
-	if not (doc.carddav_account and doc.carddav_href and doc.carddav_etag):
-		return
-	frappe.enqueue(
-		f"{JOB}.run_delete",
-		queue="short",
-		job_id=f"carddav-delete-{doc.name}",
-		deduplicate=True,
-		enqueue_after_commit=True,
-		contact=doc.name,
-		account=doc.carddav_account,
-		href=doc.carddav_href,
-		etag=doc.carddav_etag,
-	)
+def defer(contact, doctype, name, version):
+	db = frappe.db
+	if not hasattr(db, "_davsync_changes"):
+		db._davsync_changes = defaultdict(dict)
+		db.after_rollback.add(lambda: db.__dict__.pop("_davsync_changes", None))
+		db.after_commit.add(flush_changes)
+	# Keep the first pre-edit state across multiple saves of the same Address.
+	if doctype == "Contact":
+		db._davsync_changes[contact].setdefault((doctype, name), set()).add(version)
+	else:
+		db._davsync_changes[contact].setdefault((doctype, name), version)
+
+
+def postal_state(doc, contact):
+	if doc and contact in owners(doc):
+		return tuple(doc.get(k) for k in POSTAL_FIELDS)
+
+
+def committed_change(doctype, name, before, contact):
+	if doctype == "Contact":
+		return frappe.db.get_value(doctype, name, "modified") in before
+	doc = frappe.get_doc(doctype, name) if frappe.db.exists(doctype, name) else None
+	return postal_state(doc, contact) != before
+
+
+def flush_changes():
+	changes = frappe.db.__dict__.pop("_davsync_changes", {})
+	for contact, versions in changes.items():
+		if not any(committed_change(dt, name, state, contact)
+				for (dt, name), state in versions.items()):
+			continue
+		account = account_for(contact)
+		settings = can_push(account) if account else None
+		if not settings or not is_visible(frappe.get_doc("Contact", contact), settings.owner_user):
+			continue
+		frappe.cache.set_value(dirty_key(contact), 1, expires_in_sec=3600)
+		frappe.enqueue(f"{JOB}.run_push", queue="short", job_id=push_job(contact),
+			deduplicate=True, contact=contact)
+
+
+def owners(doc):
+	if not doc:
+		return set()
+	links = doc.get("links") or []
+	history = address_usage.former_links(links)
+	return {link.link_name for link in links
+		if link.link_doctype == "Contact" and link.link_name and link.name not in history}
 
 
 def on_address_update(doc, method=None) -> None:
 	if frappe.flags.in_carddav_pull or not push_accounts():
 		return
-	links = doc.get("links") or []
-	history = address_usage.former_links(links)
-	for link in links:
-		if link.link_doctype == "Contact" and link.link_name and link.name not in history:
-			enqueue_push(link.link_name)
+	trash = method == "on_trash"
+	old = doc if trash else doc.get_doc_before_save()
+	before, after = owners(old), set() if trash else owners(doc)
+	# A link-only move does not edit the card of a remaining resident.
+	changed = old and any(old.get(k) != doc.get(k) for k in POSTAL_FIELDS)
+	for name in (before | after if changed else before ^ after):
+		defer(name, "Address", doc.name, postal_state(old, name))
 
 
 def log_failure(contact, exc):
@@ -154,24 +181,12 @@ def run_push(contact) -> None:
 
 
 
-def run_delete(contact, account, href, etag) -> None:
-	with write_intent.account_operation(account):
-		return _run_delete(contact, account, href, etag)
+def run_delete(contact, account, href, etag):
+	"""Tombstone for old RQ jobs. An old payload cannot authorise remote deletion."""
+	return "blocked"
 
 
-def _run_delete(contact, account, href, etag) -> None:
-	if policy.enabled(account) and policy.held(account, contact):
-		return
-	if not frappe.db.get_value("CardDAV Account", account, "enabled") or not frappe.db.get_value(
-		"CardDAV Account", account, "push_enabled"
-	):
-		return
-	try:
-		delete_card(CardDAVClient(account), account, href, etag)
-	except PreconditionFailed:
-		log_conflict(contact, href)
-	except Exception as exc:
-		log_failure(contact, exc)
+_run_delete = run_delete
 
 
 class MassDeleteBlocked(Exception):
@@ -179,49 +194,34 @@ class MassDeleteBlocked(Exception):
 
 
 def delete_card(client, account, href, etag):
-	"""Delete one card; never without If-Match, and never more than MASS_DELETE_COUNT an hour."""
-	allow_delete(account)
-	client.delete(href, etag)
+	raise CardDAVError("Remote contact deletion is unavailable.")
 
 
 def allow_delete(account):
+	"""Reserve an attempt before transport. The stop must outlive the worker."""
 	key = frappe.cache.make_key(f"carddav-deletes:{account}")
-	count = frappe.cache.incrby(key, 1)
-	if count == 1:
-		frappe.cache.expire(key, MASS_DELETE_WINDOW_SECONDS)
-	if count <= MASS_DELETE_COUNT:
-		return
-	message = frappe._(
-		"Push was switched off: more than {0} cards would be deleted within an hour. Check the archived and"
-		" deleted contacts, then switch push on again."
-	).format(MASS_DELETE_COUNT)
-	if frappe.db.get_value("CardDAV Account", account, "push_enabled"):
-		frappe.db.set_value("CardDAV Account", account, {"push_enabled": 0, "last_error": message})
-		frappe.log_error(
-			title="CardDAV mass delete blocked",
-			message=message,
-			reference_doctype="CardDAV Account",
-			reference_name=account,
-		)
+	message = frappe._("Deletion limit reached. Review the account before switching push on again.")
+	with write_intent.independent_database() as db:
+		# Query Builder methods can bind to the request connection.
+		rows = db.sql("SELECT push_enabled FROM `tabCardDAV Account` WHERE name=%s FOR UPDATE", (account,))
+		if not rows or not rows[0][0]:
+			raise MassDeleteBlocked(message)
+		count = frappe.cache.incrby(key, 1)
+		if count == 1:
+			frappe.cache.expire(key, MASS_DELETE_WINDOW_SECONDS)
+		if count <= MASS_DELETE_COUNT:
+			return
+		db.sql("""UPDATE `tabCardDAV Account` SET push_enabled=0, last_error=%s,
+			modified=NOW(6) WHERE name=%s""", (message, account))
 	raise MassDeleteBlocked(message)
-
-
-def log_conflict(contact, href):
-	frappe.log_error(
-		title=f"CardDAV delete conflict: {contact}",
-		message=f"{href} changed on the server since the last sync and was kept.",
-		reference_doctype="Contact",
-		reference_name=contact,
-	)
 
 
 def account_for(contact):
 	if not frappe.db.exists("Contact", contact):
 		return None
 	doc = frappe.get_doc("Contact", contact)
-	if doc.carddav_account:
+	if doc.carddav_account and doc.carddav_href and not (doc.archived or doc.exclude_from_address_book):
 		return doc.carddav_account
-	return next((a.name for a in push_accounts() if is_visible(doc, a.owner_user)), None)
 
 
 def is_visible(doc, user):
@@ -241,75 +241,30 @@ def can_push(account):
 
 
 def push_contact(account: str, contact: str, settings=None, client=None) -> str:
-	settings = settings or can_push(account)
+	settings = can_push(account)
 	if not settings:
 		return "skipped"
 	doc = frappe.get_doc("Contact", contact, for_update=True)
-	if doc.carddav_account and doc.carddav_account != account:
+	if doc.carddav_account == account and not doc.carddav_href:
+		raise CardDAVError("Incomplete contact link. Reconcile before writing.")
+	if doc.carddav_account != account or not doc.carddav_href:
 		return "skipped"
-	if policy.enabled(account) and policy.held(account, contact, bool(doc.carddav_href)):
+	if policy.held(account, contact):
 		return "review"
 	status = sync_card(doc, account, settings, client)
-	if status == "skipped":
-		store(doc, {"carddav_synced_at": now_datetime()})
 	frappe.cache.delete_value(failed_key(contact))
 	return status
 
 
 def sync_card(doc, account, settings, client):
-	if (
-		doc.exclude_from_address_book or doc.archived or not is_visible(doc, settings.owner_user)
-	) and write_intent.pending_update(doc.name):
-		raise CardDAVError("Resolve the outstanding contact update before unlinking or deleting.")
-	if doc.exclude_from_address_book:
-		return exclude_card(doc, account, client)
-	if doc.archived:
-		return remove_card(doc, account, client, unlink=False, status="deleted")
-	if not is_visible(doc, settings.owner_user):
-		if not doc.carddav_href:
-			return "skipped"
-		store(doc, {**dict.fromkeys(UNLINK_FIELDS), "carddav_synced_at": now_datetime()})
-		return "unlinked"
-	if not doc.carddav_href:
-		current = frappe.db.get_value("Contact", doc.name, UNLINK_FIELDS, as_dict=True, for_update=True)
-		if not current or (current.carddav_account and current.carddav_account != account):
-			raise CardDAVError("Contact account changed during push")
-		doc.update(current)
+	if doc.archived or doc.exclude_from_address_book or not is_visible(doc, settings.owner_user):
+		if write_intent.pending_update(doc.name):
+			raise CardDAVError("Reconcile the outstanding update before resuming sync.")
+		return "skipped"
+	if doc.carddav_account != account or not doc.carddav_href:
+		return "skipped"
 	with country_cache():
 		return write_card(client or CardDAVClient(account), account, doc, settings.address_book_url)
-
-
-def exclude_card(doc, account, client):
-	return remove_card(doc, account, client, unlink=True, status="excluded")
-
-
-def remove_card(doc, account, client, unlink, status):
-	deletable = bool(doc.carddav_href and doc.carddav_etag)
-	linked = bool(doc.carddav_href or doc.carddav_uid)
-	if not deletable and not (unlink and linked):
-		return "skipped" if not unlink else status
-	if deletable and doc.carddav_account != account:
-		return "skipped"
-	if deletable:
-		client = client or CardDAVClient(account)
-		try:
-			delete_card(client, account, doc.carddav_href, doc.carddav_etag)
-		except PreconditionFailed:
-			if policy.enabled(account):
-				raise
-			return keep_changed_card(doc, client)
-	cleared = dict.fromkeys(UNLINK_FIELDS) if unlink else {"carddav_etag": None}
-	store(doc, {**cleared, "carddav_synced_at": now_datetime()})
-	return status
-
-
-def keep_changed_card(doc, client):
-	"""The card changed on the server after our last sync: keep it and let the next pull bring it in."""
-	log_conflict(doc.name, doc.carddav_href)
-	fetched = client.multiget([doc.carddav_href])
-	etag = fetched[0][1] if fetched else None
-	store(doc, {"carddav_etag": etag, "carddav_synced_at": now_datetime()})
-	return "conflict"
 
 
 def push_pending(account: str) -> None:
@@ -324,7 +279,11 @@ def _push_pending(account: str) -> None:
 	client = CardDAVClient(account)
 	for contact in pending_contacts(account, settings.owner_user):
 		try:
+			if not can_push(account):
+				return
 			push_contact(account, contact, settings, client)
+		except MassDeleteBlocked:
+			raise
 		except Exception as exc:
 			frappe.db.rollback()
 			log_failure(contact, exc)
@@ -334,42 +293,15 @@ def _push_pending(account: str) -> None:
 
 def pending_contacts(account, owner):
 	rows = frappe.db.sql(
-		f"""select name, ifnull(carddav_href, '') = '' as hrefless from `tabContact`
+		f"""select name from `tabContact`
 		where (carddav_synced_at is null
 			or modified > carddav_synced_at + interval {pull.PENDING_SLACK_SECONDS} second)
-		and ((carddav_account = %(account)s and ifnull(carddav_href, '') != '')
-			or (%(new_allowed)s and archived = 0 and exclude_from_address_book = 0 and ifnull(carddav_href, '') = ''
-				and ifnull(carddav_account, '') in ('', %(account)s)
-				and modified < %(cutoff)s
-				and {get_adapter().visible_condition(owner)}))
-		order by ifnull(carddav_href, '') = '', modified asc""",
-		{
-			"account": account,
-			"new_allowed": int(pull_completed(account)),
-			"cutoff": add_to_date(now_datetime(), minutes=-NEW_CONTACT_DELAY_MINUTES),
-		},
-		as_dict=True,
+		and carddav_account = %s and ifnull(carddav_href, '') != ''
+		and archived = 0 and exclude_from_address_book = 0
+		order by modified asc""", (account,), pluck=True,
 	)
-	blocked = set()
-	candidates = set()
-	if policy.enabled(account):
-		for change in frappe.get_all(
-			policy.REVIEW,
-			filters=dict(account=account, status="Pending"),
-			fields=["contact_name", "reason", "changes"],
-		):
-			if change.contact_name:
-				blocked.add(change.contact_name)
-			elif change.reason == "Possible duplicate":
-				candidates.update(json.loads(change.changes)["candidates"])
-	due = (
-		row.name
-		for row in rows
-		if row.name not in blocked
-		and not (row.hrefless and row.name in candidates)
-		and not frappe.cache.get_value(failed_key(row.name))
-		and not (row.hrefless and is_job_enqueued(push_job(row.name)))
-	)
+	due = (name for name in rows if not policy.held(account, name)
+		and not frappe.cache.get_value(failed_key(name)) and not is_job_enqueued(push_job(name)))
 	return list(islice(due, MAX_PENDING_PUSHES))
 
 
@@ -399,16 +331,20 @@ def _run_push_all(account: str) -> None:
 	counts = dict.fromkeys(("created", "updated", "unchanged", "failed"), 0)
 	contacts = frappe.get_all(
 		"Contact",
-		filters={"archived": 0},
+		filters={"archived": 0, "exclude_from_address_book": 0, "carddav_account": account},
 		fields=["name", "exclude_from_address_book", "carddav_href"],
 		order_by="creation asc",
 	)
 	for row in contacts:
-		if row.exclude_from_address_book and not row.carddav_href:
+		if not row.carddav_href:
 			continue
 		contact = row.name
 		try:
+			if not can_push(account):
+				return
 			status = push_contact(account, contact, settings, client)
+		except MassDeleteBlocked:
+			raise
 		except Exception as exc:
 			frappe.db.rollback()
 			log_failure(contact, exc)
@@ -442,6 +378,14 @@ def create_card(client, account, doc, href, card, text):
 			client.reconcile_card(location)
 		)
 		remote = vcard.parse(remote_text)
+		check_validator(remote_etag)
+		if not remote.uid or not remote_href:
+			raise CardDAVError("Missing identity on creation. Reconcile before retrying.")
+		verified_card(remote_text, remote.uid)
+		check_location(account, doc, remote_href)
+		if frappe.db.exists("Contact", {"carddav_account": account, "carddav_uid": remote.uid,
+				"name": ["!=", doc.name]}):
+			raise CardDAVError("Returned identity is already linked. Reconcile before retrying.")
 
 	except Exception as exc:
 		write_intent.mark_uncertain(intent, exc)
@@ -469,20 +413,14 @@ def write_card(client, account, doc, book_url):
 	card = card_from_contact(doc)
 	href = doc.carddav_href
 	if not href:
-		if doc.carddav_uid or doc.carddav_etag or doc.carddav_raw:
-			raise CardDAVError("Incomplete contact link. Reconcile before creating a contact.")
-		new = str(uuid.uuid4()).upper()
-		card.uid = card.uid or new
-		href = f"{book_path(book_url)}{new}.vcf"
+		raise CardDAVError("First export requires explicit approval.")
+
 	text = vcard.render(card, doc.carddav_raw or "")
 	if doc.carddav_href and doc.carddav_etag and same_card(text, doc.carddav_raw):
 		store(doc, {"carddav_synced_at": now_datetime()})
 		return "unchanged"
 	managed = policy.enabled(account)
-	if managed:
-		check_outgoing_addresses(doc, card)
-	if not doc.carddav_href:
-		return create_card(client, account, doc, href, card, text)
+	check_outgoing_addresses(doc, card)
 
 	if not doc.carddav_etag:
 		raise CardDAVError(
@@ -696,9 +634,23 @@ def check_outgoing_addresses(doc, card):
 
 	rows = [row for row in policy.address_versions(doc.name) if not row.disabled]
 	if doc.address and doc.address not in {row.name for row in rows}:
-		raise CardDAVError("Reconcile the selected address and its current Contact link before pushing.")
-	if any(not row.carddav_type and row.address_type not in ("Personal", "Office", "Other") for row in rows):
-		raise CardDAVError("Confirm the correspondence role of linked addresses before pushing.")
+		if not address_usage.commercial_preference(doc.address):
+			raise CardDAVError("Review the selected address and its current Contact link before pushing.")
+		commercial = frappe.get_doc("Address", doc.address, for_update=True)
+		rows.append(commercial)
+	# A correspondence preference is independent of ADR. Billing and shipping
+	# never become personal roles, even with an explicit WORK label.
+	for row in rows:
+		if row.address_type in ("Billing", "Shipping"):
+			if doc.carddav_raw:
+				base = vcard.plain_card(vcard.parse(doc.carddav_raw))
+				if (any(address_review.location(a) == pull.location_key(row) for a in base.addresses)
+						or any(a not in card.addresses for a in base.addresses)):
+					raise CardDAVError("Review the correspondence role of the accepted commercial address before changing the card.")
+			continue
+		if row.address_type not in ("Personal", "Office", "Other"):
+			raise CardDAVError("Confirm the correspondence role of linked addresses before pushing.")
+
 	groups = address_review.group(policy.comparable_addresses(card.addresses))
 	if None in groups or any(len(group) > 1 for group in groups.values()):
 		raise CardDAVError("Reconcile ambiguous contact address roles before pushing.")
@@ -949,6 +901,8 @@ def addresses(doc, base):
 	result = []
 	matched = set()
 	for row in rows:
+		if row.address_type not in ("Personal", "Office", "Other"):
+			continue
 		fields = crm_fields(row)
 		label = cstr(row.carddav_type) or ADDRESS_LABELS.get(row.address_type, "")
 		# Prefer the matching role when Home and Business share a physical location.

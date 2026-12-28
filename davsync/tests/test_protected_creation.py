@@ -19,9 +19,13 @@ REMOTE = (
 
 class TestProtectedCreation(TestCase):
 	def setUp(self):
+		exists = patch.object(push.frappe.db, "exists", return_value=False)
+		self.exists = exists.start()
+		self.addCleanup(exists.stop)
 		self.client = Mock()
 		self.doc = Mock(name="contact")
 		self.doc.name = "contact-1"
+		self.doc.address = None
 		self.card = vcard.Card(uid="provisional")
 		self.client.put_card.return_value = LOCATION, ""
 		self.client.reconcile_card.return_value = (
@@ -54,6 +58,12 @@ class TestProtectedCreation(TestCase):
 		self.write_intent.complete.assert_called_once_with(
 			"intent"
 		)
+
+	def test_duplicate_readback_stays_unresolved(self):
+		self.exists.return_value = True
+		self.assertRaises(push.CardDAVError, self.create)
+		self.write_intent.mark_uncertain.assert_called_once()
+		self.store.assert_not_called()
 
 	def test_failed_reservation_prevents_put(self):
 		self.write_intent.reserve.side_effect = (
@@ -119,32 +129,14 @@ class TestProtectedCreation(TestCase):
 
 		self.write_intent.complete.assert_not_called()
 
-	def test_new_contact_uses_protected_creation(self):
+	def test_unapproved_creation_is_blocked(self):
+		from davsync.carddav.client import CardDAVError
+
 		self.doc.carddav_href = None
-		self.doc.carddav_uid = None
-		self.doc.carddav_etag = None
-		self.doc.carddav_raw = None
-
-		with (
-			patch.object(
-				push, "card_from_contact",
-				return_value=self.card
-			),
-			patch.object(
-				push, "create_card",
-				return_value="created"
-			) as create,
-		):
-			result = push.write_card(
-				self.client,
-				"account",
-				self.doc,
-				"https://example.test/contacts/",
-			)
-
-		self.assertEqual(result, "created")
-		create.assert_called_once()
-		self.client.put.assert_not_called()
+		with patch.object(push, "card_from_contact", return_value=self.card), self.assertRaises(CardDAVError):
+			push.write_card(self.client, "account", self.doc, "https://example.test/contacts/")
+		self.write_intent.reserve.assert_not_called()
+		self.client.put_card.assert_not_called()
 
 	def test_missing_etag_blocks_creation(self):
 		from davsync.carddav.client import CardDAVError

@@ -135,7 +135,7 @@ class TestPolicy(PolicyCase):
 		self.assertFalse(doc.reload().archived)
 		self.decide("Keep locally")
 		self.assertTrue(doc.reload().exclude_from_address_book)
-		self.assertFalse(doc.carddav_account)
+		self.assertEqual(doc.carddav_account, self.account)
 
 	def test_duplicate(self):
 		doc = self.start("EMAIL:duplicate@example.test")
@@ -284,7 +284,7 @@ class TestPolicy(PolicyCase):
 		frappe.db.set_value("Contact", doc.name, "exclude_from_address_book", 1)
 		self.edit("TITLE:Old", "TITLE:New")
 		self.decide("Keep inactive")
-		self.assertFalse(doc.reload().carddav_href)
+		self.assertEqual(doc.reload().carddav_href, self.href)
 		self.assertEqual(self.pull()["created"], 0)
 		self.assertIn(self.href, FakeServer.cards)
 

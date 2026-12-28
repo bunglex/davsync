@@ -277,17 +277,15 @@ def apply_card(account, href, etag, card, initial, present=None, *, separate=Fal
 		return name, "skipped"
 	if managed and name:
 		return policy.incoming(account, name, href, etag, card)
-	if name and frappe.db.get_value("Contact", name, "exclude_from_address_book"):
-		if push.can_push(account):
-			push.push_contact(account, name)
+	if name and frappe.db.exists("Contact", {"name": name, "exclude_from_address_book": 1}):
+		return name, "skipped"
+	if name and frappe.db.get_value("Contact", name, "archived"):
 		return name, "skipped"
 	if name and has_pending_push(name) and push.can_push(account):
 		push.push_contact(account, name)
 		return name, "pushed"
 	if name:
 		doc = frappe.get_doc("Contact", name)
-		if doc.archived and not doc.carddav_etag:
-			doc.archived = 0
 		authoritative = True
 		fill_contact(doc, card, adapter.contact_link(card), authoritative)
 		outcome = "updated"
@@ -609,8 +607,9 @@ def location_key(fields):
 
 
 def address_type(label):
-	types = set(label.lower().split(",")) - {"pref", ""}
-	return ADDRESS_TYPES.get(types.pop(), "Other") if len(types) == 1 else "Other"
+	from davsync.carddav.address_review import slot
+
+	return ADDRESS_TYPES.get(slot(label), "Other")
 
 
 def insert_address(doctype, name, title, fields, label):
@@ -633,8 +632,9 @@ def sync_addresses(doctype, name, title, addresses, authoritative):
 	existing = frappe.get_all(
 		"Address",
 		filters={"name": ("in", linked or [""]), "disabled": 0},
-		fields=["name", "address_line1", "city", "pincode", *UPDATED_ADDRESS_FIELDS],
+		fields=["name", "address_type", "address_line1", "city", "pincode", *UPDATED_ADDRESS_FIELDS],
 	)
+	existing = [row for row in existing if row.address_type not in ("Billing", "Shipping")]
 	# A new/adopted card may carry several distinct flats at the same building.
 	key_for = address_key if authoritative else location_key
 	keys = {key_for(row): row for row in existing}
@@ -746,7 +746,7 @@ def set_photo(doc, card, authoritative):
 
 def archive_href(account: str, href: str) -> int:
 	names = frappe.get_all(
-		"Contact", filters={"carddav_account": account, "carddav_href": href, "archived": 0}, pluck="name"
+		"Contact", filters={"carddav_account": account, "carddav_href": href, "archived": 0, "exclude_from_address_book": 0}, pluck="name"
 	)
 	if policy.enabled(account):
 		return policy.missing(account, href, names)

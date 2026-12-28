@@ -177,11 +177,11 @@ class TestCardDAVClient(IntegrationTestCase):
 			with self.assertRaises(PreconditionFailed):
 				self.client.put(f"{BOOK_PATH}a.vcf", "x", '"old"')
 
-	def test_delete_sends_if_match_and_tolerates_missing(self):
-		with self.patched([FakeResponse("", 204), FakeResponse("", 404)]) as request:
-			self.client.delete(f"{BOOK_PATH}a.vcf", '"e1"')
-			self.client.delete(f"{BOOK_PATH}a.vcf", '"e2"')
-		self.assertEqual(request.call_args_list[0].kwargs["headers"]["If-Match"], '"e1"')
+	def test_even_an_exact_etag_does_not_authorise_delete(self):
+		with self.patched([]) as request:
+			with self.assertRaisesRegex(CardDAVError, "unavailable"):
+				self.client.delete(f"{BOOK_PATH}a.vcf", '"e1"')
+			request.assert_not_called()
 
 	def test_retries_server_errors_then_succeeds(self):
 		with self.patched([FakeResponse("", 503), FakeResponse("", 204, {"ETag": '"e"'})]) as request:
@@ -205,18 +205,11 @@ class TestCardDAVClient(IntegrationTestCase):
 			self.client.put(f"{BOOK_PATH}a.vcf", "x", '"e1"')
 		self.assertEqual(request.call_count, 2)
 
-	def test_delete_retried_on_connection_error(self):
-		queue = [requests.ConnectionError("down"), FakeResponse("", 404)]
-
-		def respond(*args, **kwargs):
-			item = queue.pop(0)
-			if isinstance(item, Exception):
-				raise item
-			return item
-
-		with patch.object(requests.Session, "request", autospec=True, side_effect=respond) as request:
-			self.client.delete(f"{BOOK_PATH}a.vcf", '"e1"')
-		self.assertEqual(request.call_count, 2)
+	def test_old_delete_request_cannot_be_retried(self):
+		with self.patched([]) as request:
+			with self.assertRaisesRegex(CardDAVError, "unavailable"):
+				self.client.request("DELETE", f"{BOOK_PATH}a.vcf")
+			request.assert_not_called()
 
 	def test_unconfigured_address_book_raises(self):
 		self.client.address_book_url = ""
@@ -251,10 +244,10 @@ class TestCardDAVClient(IntegrationTestCase):
 		boom = requests.ConnectionError(f"https://alice:{PASSWORD}@cloud.example.test failed")
 		with patch.object(requests.Session, "request", autospec=True, side_effect=boom):
 			with self.assertRaises(CardDAVError) as ctx:
-				self.client.delete(f"{BOOK_PATH}a.vcf", '"e"')
+				self.client.put(f"{BOOK_PATH}a.vcf", "x", '"e"')
 		self.assertNotIn(PASSWORD, str(ctx.exception))
 		self.assertIsNone(ctx.exception.__cause__)
 		with self.patched([FakeResponse(f"echo {PASSWORD}", 500)] * 3):
 			with self.assertRaises(CardDAVError) as ctx:
-				self.client.delete(f"{BOOK_PATH}a.vcf", '"e"')
+				self.client.put(f"{BOOK_PATH}a.vcf", "x", '"e"')
 		self.assertNotIn(PASSWORD, str(ctx.exception))

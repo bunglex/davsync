@@ -447,6 +447,9 @@ class CardDAVClient:
 		return urljoin(self.collection_url() or self.server_url, href)
 
 	def request(self, method, href, allow=(), retry=True, **kwargs):
+		# CalDAV also uses this transport for explicitly authorised event changes.
+		if method.upper() == "DELETE" and self.DATA == CardDAVClient.DATA:
+			raise CardDAVError("Remote contact deletion is unavailable.")
 		url = self.on_server(self.absolute(href))
 		path = urlparse(url).path
 		for attempt in range(1, MAX_ATTEMPTS + 1):

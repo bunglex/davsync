@@ -27,8 +27,9 @@ def pending(account, **filters):
 
 
 def held(account, contact, linked=True):
+	scope = {"account": account} if account else {}
 	# A candidate must not be independently exported before its identity is settled.
-	if pending(account, contact_name=contact):
+	if frappe.db.exists(REVIEW, dict(**scope, status="Pending", contact_name=contact)):
 		return True
 	if linked:
 		return False
@@ -36,7 +37,7 @@ def held(account, contact, linked=True):
 		contact in json.loads(data)["candidates"]
 		for data in frappe.get_all(
 			REVIEW,
-			filters=dict(account=account, status="Pending", reason="Possible duplicate"),
+			filters=dict(**scope, status="Pending", reason="Possible duplicate"),
 			pluck="changes",
 		)
 	)
@@ -493,7 +494,7 @@ def decide(change: str, action: str, revision: str, address_choices: str | None 
 			if action == "Archive":
 				push.store(doc, dict(archived=1, carddav_etag=None, carddav_synced_at=now_datetime()))
 			else:
-				push.store(doc, {**dict.fromkeys(push.UNLINK_FIELDS), "exclude_from_address_book": 1})
+				push.store(doc, {"exclude_from_address_book": 1, "carddav_etag": None})
 		else:
 			text, etag = client.read_card(row.resource)
 			card = vcard.plain_card(vcard.parse(text))
@@ -502,7 +503,6 @@ def decide(change: str, action: str, revision: str, address_choices: str | None 
 				frappe.throw(_("Remote contact changed. Run sync again and reload this review."))
 			if row.reason == "Inactive contact":
 				if action == "Keep inactive":
-					push.store(doc, dict.fromkeys(push.UNLINK_FIELDS))
 					status = "Ignored"
 				elif action == "Restore and review":
 					push.store(doc, dict(archived=0, exclude_from_address_book=0))

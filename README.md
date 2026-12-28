@@ -26,8 +26,8 @@ servers.
   should never be imported.
 - **Safety nets.** ETag preconditions on every write, a sync token per account, and a guard that
   refuses to archive or cancel more than 20 records and 30 % of an account after a suspicious
-  full listing. On the push side, more than 20 deletions within an hour switch push off until
-  you switch it on again.
+  full listing. Remote contact deletion is disabled. The independent limiter also stops
+  push on the 21st reservation within an hour.
 - **Hardened against hostile input.** The sync bookkeeping fields cannot be set through the API or
   the desk. Requests only go to the account's server over https, never follow redirects, and only
   touch objects inside the configured address book or calendar. Deletes always carry `If-Match`.
@@ -73,9 +73,9 @@ see [Frappe as the contact master](docs/contact-review.md).
   name linked to the same record (see `contact_link` in [docs/extending.md](docs/extending.md)).
   Otherwise a new contact is created.
 - A card deleted on the server archives the contact (`archived`), it is never deleted.
-- Archiving a contact or ticking *Exclude from address book* removes the card from the server.
-- Saving a contact pushes it right away. The scheduled run catches up on anything missed and
-  picks up new contacts once the first pull has finished.
+- Archive retires a Contact locally. Exclude suspends updates and preserves the link.
+- Saves and scans update eligible links only. See [contact lifecycle](docs/contact-lifecycle.md)
+  for operator review of a first export, recovery and upgrade order.
 
 ## Development
 

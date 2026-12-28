@@ -1,0 +1,208 @@
+"""Real transaction checks. Run last, on a disposable, network-isolated database only."""
+
+import unittest
+from unittest.mock import patch
+
+import frappe
+
+from davsync.carddav import push, single, write_intent
+from davsync.carddav.client import CardDAVError
+from davsync.tests.helpers import make_carddav_account, make_contact, tag
+from davsync.tests.test_contacts import BOOK, FakeServer
+
+
+class TestContactLifecycle(unittest.TestCase):
+	def setUp(self):
+		if not (frappe.flags.in_test and frappe.flags.davsync_disposable_database
+				and frappe.conf.pause_scheduler and frappe.are_emails_muted()):
+			self.skipTest("Requires an explicitly disposable database with isolated Redis and no workers")
+		self.assertEqual(frappe.session.user, "Administrator")
+		self.jobs = self.enterContext(patch.object(frappe, "enqueue"))
+		self.enterContext(patch.object(push, "CardDAVClient", FakeServer))
+		FakeServer.cards, FakeServer.calls = {}, []
+		self.account = self.book()
+		self.person = make_contact("Local", tag())
+		frappe.db.commit()
+		self.jobs.reset_mock()
+		self.addCleanup(frappe.db.rollback)
+
+	def book(self, push_enabled=1):
+		doc = make_carddav_account(address_book_url=BOOK, enabled=1,
+			push_enabled=push_enabled, frappe_authoritative=1)
+		doc.db_set("sync_token", tag())
+		return doc.name
+
+	def export(self):
+		code = single.first_export(self.account, self.person.name).split()[-1]
+		single.first_export(self.account, self.person.name, approve=code)
+		self.person.reload()
+
+	def test_explicit_first_export_is_bound_to_one_account_and_version(self):
+		other, inbound = self.book(), self.book(0)
+		name = self.person.name
+		frappe.db.commit()
+		push.run_push(name)
+		for account in (self.account, other, inbound):
+			self.assertNotIn(name, push.pending_contacts(account, "Administrator"))
+			push.run_push_all(account)
+		self.assertFalse(FakeServer.calls)
+		self.assertRaises(single.Stop, single.first_export, inbound, name)
+		code = single.first_export(self.account, name).split()[-1]
+		self.assertRaises(single.Stop, single.first_export, other, name, approve=code)
+		self.person.designation = "Updated"
+		self.person.save()
+		frappe.db.commit()
+		self.assertRaises(single.Stop, single.first_export, self.account, name, approve=code)
+		self.export()
+		self.assertRaises(single.Stop, single.first_export, other, name)
+		self.assertEqual(self.person.carddav_account, self.account)
+		self.assertEqual(len(FakeServer.calls), 1)
+
+	def test_durable_stop_and_legacy_workers(self):
+		self.export()
+		doc = self.person
+		settings = push.can_push(self.account)
+		for _ in range(20):
+			push.allow_delete(self.account)
+		self.assertRaises(push.MassDeleteBlocked, push.allow_delete, self.account)
+		frappe.db.rollback()
+		frappe.cache.delete(frappe.cache.make_key(f"carddav-deletes:{self.account}"))
+		self.assertRaises(push.MassDeleteBlocked, push.allow_delete, self.account)
+		for field in ("archived", "exclude_from_address_book", None):
+			if field:
+				doc.set(field, 1)
+				doc.save()
+				frappe.db.commit()
+				push.run_push(doc.name)
+				doc.set(field, 0)
+			else:
+				self.assertRaises(frappe.ValidationError, frappe.delete_doc, "Contact", doc.name)
+				frappe.db.rollback()
+				push.run_delete(doc.name, self.account, doc.carddav_href, doc.carddav_etag)
+			self.assertEqual(push.push_contact(self.account, doc.name, settings), "skipped")
+			with write_intent.independent_database() as db:
+				self.assertEqual(db.sql("SELECT push_enabled FROM `tabCardDAV Account` WHERE name=%s",
+					(self.account,))[0][0], 0)
+		self.assertEqual(len(FakeServer.calls), 1)
+
+	def test_former_owner_commits_once_and_rollback_is_silent(self):
+		self.export()
+		mover = self.person
+		self.person = make_contact("Remaining", tag())
+		frappe.db.commit()
+		self.export()
+		resident = self.person
+		address = frappe.get_doc(doctype="Address", address_title=tag(), address_type="Personal",
+			address_line1="10 Shared Lane", city="Chester", country="United Kingdom",
+			links=[dict(link_doctype="Contact", link_name=p.name) for p in (mover, resident)]).insert()
+		frappe.db.commit()
+		self.assertEqual({c.kwargs["contact"] for c in self.jobs.call_args_list}, {mover.name, resident.name})
+		for doc in (mover, resident):
+			push.run_push(doc.name)
+		self.jobs.reset_mock()
+		for commit in (False, True):
+			address.reload()
+			address.remove(next(r for r in address.links if r.link_name == mover.name))
+			address.save()
+			push.on_address_update(address)
+			self.jobs.assert_not_called()
+			if not commit:
+				frappe.db.rollback()
+			else:
+				frappe.db.commit()
+		self.jobs.assert_called_once()
+		self.assertEqual(self.jobs.call_args.kwargs["contact"], mover.name)
+		before = len(FakeServer.calls)
+		push.run_push(mover.name)
+		push.run_push(mover.name)
+		self.assertEqual(len(FakeServer.calls), before + 1)
+		self.assertFalse(push.vcard.parse(mover.reload().carddav_raw).addresses)
+		self.assertTrue(push.vcard.parse(resident.reload().carddav_raw).addresses)
+
+	def test_remote_success_survives_local_rollback(self):
+		self.export()
+		doc = self.person
+		doc.designation = "Architect"
+		doc.save()
+		frappe.db.commit()
+		with patch.object(push, "store", side_effect=RuntimeError("local failure")):
+			self.assertRaises(RuntimeError, push.push_contact, self.account, doc.name)
+		frappe.db.rollback()
+		self.assertTrue(write_intent.pending_update(doc.name))
+		self.assertRaises(CardDAVError, push.run_push_all, self.account)
+		self.assertEqual(push.reconcile_update(self.account, doc.name), "updated")
+		self.assertFalse(write_intent.pending_update(doc.name))
+		self.assertEqual(len(FakeServer.calls), 2)
+
+	def test_restore_bulk_and_old_jobs_keep_one_identity(self):
+		from frappe.desk.doctype.bulk_update.bulk_update import submit_cancel_or_update_docs
+
+		self.export()
+		doc = self.person
+		original = tuple(doc.get(k) for k in push.UNLINK_FIELDS)
+		for key in ("archived", "exclude_from_address_book"):
+			self.assertFalse(submit_cancel_or_update_docs("Contact", [doc.name], "update", {key: 1}))
+			push.run_push(doc.name)
+			push.run_delete(doc.name, self.account, doc.carddav_href, doc.carddav_etag)
+			doc.reload()
+			self.assertTrue(doc.get(key))
+			self.assertEqual(tuple(doc.get(k) for k in push.UNLINK_FIELDS), original)
+			doc.set(key, 0)
+			doc.save()
+			frappe.db.commit()
+		frappe.db.set_value("Contact", doc.name, "owner", "Guest")
+		frappe.db.commit()
+		push.run_push(doc.name)
+		self.assertEqual(tuple(doc.reload().get(k) for k in push.UNLINK_FIELDS), original)
+		frappe.db.set_value("Contact", doc.name, "owner", "Administrator")
+		frappe.db.commit()
+		doc.reload().designation = "Restored"
+		doc.save()
+		frappe.db.commit()
+		push.run_push(doc.name)
+		self.assertEqual(len(FakeServer.calls), 2)
+		self.assertEqual(doc.reload().carddav_uid, original[-1])
+
+	def test_replacement_across_two_saves_and_savepoint_rollback(self):
+		self.export()
+		doc = self.person
+		def address(street):
+			return frappe.get_doc(doctype="Address", address_title=tag(), address_type="Personal",
+				address_line1=street, city="Chester", country="United Kingdom",
+				links=[dict(link_doctype="Contact", link_name=doc.name)]).insert()
+		old = address("1 Cedar Lane")
+		frappe.db.commit()
+		push.run_push(doc.name)
+		self.jobs.reset_mock()
+		frappe.db.savepoint("hold")
+		old.set("links", [])
+		old.save()
+		frappe.db.rollback(save_point="hold")
+		frappe.db.commit()
+		self.jobs.assert_not_called()
+		old.reload().set("links", [])
+		old.save()
+		old.address_title = tag()
+		old.save()
+		address("2 Cedar Lane")
+		frappe.db.commit()
+		self.jobs.assert_called_once()
+		push.run_push(doc.name)
+		self.assertEqual([a["street"] for a in push.vcard.parse(doc.reload().carddav_raw).addresses], ["2 Cedar Lane"])
+
+	def test_duplicate_and_uncertain_create_cannot_be_replayed(self):
+		name = self.person.name
+		card = push.card_from_contact(self.person)
+		card.uid = tag()
+		FakeServer.cards["/contacts/other.vcf"] = ('"other"', push.vcard.render(card, ""))
+		self.assertRaisesRegex(single.Stop, "duplicate", single.first_export, self.account, name)
+		FakeServer.cards.clear()
+		code = single.first_export(self.account, name).split()[-1]
+		with patch.object(push, "store", side_effect=RuntimeError("local failure")):
+			self.assertRaises(RuntimeError, single.first_export, self.account, name, approve=code)
+		frappe.db.rollback()
+		self.assertTrue(write_intent.has_unresolved(self.account))
+		self.assertRaises(CardDAVError, single.first_export, self.account, name, approve=code)
+		push.run_push(name)
+		self.assertEqual(len(FakeServer.calls), 1)
+		self.assertFalse(self.person.reload().carddav_href)
