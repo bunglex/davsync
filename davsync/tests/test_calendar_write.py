@@ -235,6 +235,29 @@ class TestCalendarWriter(IntegrationTestCase):
 			frappe.get_all("Event", filters={"caldav_account": self.account, "status": "Open"}), []
 		)
 
+	def test_recovered_series_rejects_writes_to_previous_url(self):
+		from davsync.tests.ical_fixtures import calendar, vevent
+
+		uid, guest = tag(), "guest@example.test"
+		old, new = CALENDAR_PATH + "old.ics", CALENDAR_PATH + "new.ics"
+		rule = ["RRULE:FREQ=DAILY;COUNT=2"]
+		body = calendar(vevent(uid, attendees=[(guest, "Guest")], extra=rule))
+		FakeClient.objects[old] = ('"old"', body)
+		self.assertEqual(sync.pull(self.account)["created"], 2)
+		FakeClient.objects = {new: ('"limited"', calendar(vevent(uid, extra=rule * 6)))}
+		self.assertEqual(sync.pull(self.account)["limited"], 1)
+		FakeClient.objects[new] = ('"new"', body)
+		self.assertFalse(sync.pull(self.account)["failed"])
+		self.assertEqual(set(sync.known_objects(self.account)), {new})
+		with (
+			patch.object(FakeWriteClient, "put_event") as put,
+			patch.object(FakeWriteClient, "delete_event") as delete,
+		):
+			self.assertRaises(CardDAVError, writer.write_event, self.account, outgoing(uid, guest), old, '"old"')
+			self.assertRaises(CardDAVError, writer.remove_event, self.account, old, '"old"')
+			put.assert_not_called()
+			delete.assert_not_called()
+
 	def test_write_and_delete_cannot_reuse_previous_calendar_ownership(self):
 		event = outgoing(tag(), "guest@example.test")
 		href, etag = writer.write_event(self.account, event)

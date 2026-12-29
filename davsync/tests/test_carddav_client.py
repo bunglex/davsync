@@ -136,7 +136,8 @@ class TestCardDAVClient(IntegrationTestCase):
 			self.assertEqual(request.call_args.kwargs["headers"]["Depth"], "1")
 
 	def test_no_token_lists_everything(self):
-		listing = multistatus(entry(f"{BOOK_PATH}a.vcf", '<d:getetag>"e1"</d:getetag>'))
+		listing = multistatus(book("contacts", "Contacts"),
+			entry(f"{BOOK_PATH}a.vcf", '<d:getetag>"e1"</d:getetag>'))
 		with self.patched([listing]) as request:
 			changed, _, token, full = self.client.sync(None)
 		self.assertTrue(full)
@@ -254,6 +255,22 @@ class TestCardDAVClient(IntegrationTestCase):
 				self.client.put(f"{BOOK_PATH}a.vcf", "x", '"e"')
 		self.assertNotIn(PASSWORD, str(ctx.exception))
 
+	def test_full_inventory_requires_one_valid_response_for_this_book(self):
+		member = entry(BOOK_PATH + "one.vcf", '<d:getetag>"v"</d:getetag>')
+		root = book("contacts", "Contacts")
+		for roots in ((), (root, root), (root.replace(BOOK_PATH, BOOK_PATH + ";other"),),
+				(root, root.replace(BOOK_PATH, BOOK.rstrip("/"))),
+				(book("other", "Other"),), (gone(BOOK_PATH),), (entry(BOOK_PATH),),
+				(root.replace("200 OK", "403 Denied"),), (root.replace(BOOK_PATH, BOOK_PATH + "?other"),)):
+			with self.subTest(roots=roots), self.patched([multistatus(member, *roots)]):
+				self.assertRaises(CardDAVError, self.client.list_all)
+		with self.patched([multistatus(member, root)]):
+			self.assertEqual(self.client.list_all(), ([(BOOK_PATH + "one.vcf", '"v"')], [], "", True))
+		with self.patched([FakeResponse("", 409), multistatus(member)]):
+			self.assertRaises(CardDAVError, self.client.sync, "stale")
+		with self.patched([multistatus(member, token="next")]):
+			self.assertEqual(self.client.sync("prior"), ([(BOOK_PATH + "one.vcf", '"v"')], [], "next", False))
+
 	def test_partial_inventory(self):
 		path = BOOK_PATH + "a.vcf"
 		valid = entry(path, '<d:getetag>"one"</d:getetag>')
@@ -264,7 +281,7 @@ class TestCardDAVClient(IntegrationTestCase):
 			(valid.replace("</d:href>", "</d:href><d:href>b</d:href>"),),
 			(entry(path, "<d:getetag>*</d:getetag>"),),
 		):
-			with self.subTest(parts=parts), self.patched([multistatus(*parts)]):
+			with self.subTest(parts=parts), self.patched([multistatus(book("contacts", "Contacts"), *parts)]):
 				self.assertRaises(CardDAVError, self.client.list_all)
 		for response in (FakeResponse("<bad/>"), multistatus(), FakeResponse("<broken")):
 			with self.patched([response]):

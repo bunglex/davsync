@@ -873,6 +873,58 @@ class TestDeletionEvidence(PolicyCase):
 		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "token-next")
 		self.assertFalse(FakeServer.calls)
 
+	def test_member_only_full_pull_cannot_infer_a_deletion(self):
+		from davsync.carddav.client import CardDAVClient
+
+		doc = self.start()
+		FakeServer.cards.clear()
+		self.card("Unrelated", "Team", "KIND:group")
+		before = frappe.db.get_value(policy.ACCOUNT, self.account, ["sync_token", "last_sync"])
+		with patch.object(FakeServer, "sync", CardDAVClient.sync), FakeServer.http_listing(complete=False):
+			self.assertRaises(CardDAVError, self.pull, True)
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, ["sync_token", "last_sync"]), before)
+		self.assertFalse(policy.pending(self.account))
+		self.assertEqual(doc.reload().carddav_href, self.href)
+		self.assertFalse(doc.archived or FakeServer.calls)
+
+	def incomplete_deletion(self, action, *extra):
+		doc = self.start()
+		FakeServer.cards.clear()
+		FakeServer.deleted = [self.href]
+		self.pull()
+		row = self.row()
+		self.card("Unrelated", "Example", *extra)
+		token = frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token")
+		with FakeServer.http_listing(complete=False):
+			self.assertRaises(CardDAVError, self.decide, action)
+		self.assertEqual(self.row().as_dict(), row.as_dict())
+		self.assertEqual(doc.reload().carddav_href, self.href)
+		self.assertFalse(doc.archived or doc.exclude_from_address_book)
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), token)
+		with FakeServer.http_listing(complete=True):
+			self.assertEqual(self.decide(action), "Resolved")
+		self.assertFalse(FakeServer.calls)
+
+	def test_member_only_group_cannot_authorise_archive(self):
+		self.incomplete_deletion("Archive", "KIND:group")
+
+	def test_member_only_contact_cannot_authorise_keep_locally(self):
+		self.incomplete_deletion("Keep locally")
+
+	def test_member_only_inventory_holds_delayed_move_until_complete(self):
+		doc, row = self.relocated()
+		with FakeServer.http_listing(complete=False):
+			self.assertTrue(self.pull()["failed"])
+		self.assertEqual(self.row().as_dict(), row.as_dict())
+		self.assertEqual(doc.reload().carddav_href, self.href)
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
+		with FakeServer.http_listing(complete=True):
+			self.assertFalse(self.pull()["failed"])
+		self.assertEqual(self.row().name, row.name)
+		self.assertEqual(doc.reload().carddav_href, "new.vcf")
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "token-next")
+		self.assertFalse(FakeServer.calls)
+
 	def group_decision(self, action):
 		doc = self.start()
 		FakeServer.cards.clear()

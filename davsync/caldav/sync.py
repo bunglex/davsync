@@ -333,6 +333,7 @@ def refetch(account, hrefs):
 
 
 def pull_one(context, href, etag, text):
+	moving = href in context.moves
 	frappe.db.savepoint(SAVEPOINT)
 	try:
 		events = ical.parse(text, context.tz, context.since, context.until)
@@ -346,6 +347,10 @@ def pull_one(context, href, etag, text):
 			reference_doctype="CardDAV Account",
 			reference_name=context.account,
 		)
+		if moving:
+			# The source is still authoritative. Hold its deletion and the checkpoint,
+			# and never cache the destination as skipped on the next listing.
+			return Counter(limited=1, failed=1)
 		remember(context.account, href, etag, error=str(exc)[:500])
 		return Counter(limited=1)
 	except Exception as exc:
@@ -361,7 +366,8 @@ def pull_one(context, href, etag, text):
 				reference_doctype="CardDAV Account",
 				reference_name=context.account,
 			)
-		remember(context.account, href, etag, failed=True)
+		if not moving:
+			remember(context.account, href, etag, failed=True)
 		return Counter(failed=1)
 	remember(context.account, href, etag)
 	frappe.db.release_savepoint(SAVEPOINT)

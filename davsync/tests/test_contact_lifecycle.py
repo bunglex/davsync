@@ -318,6 +318,38 @@ class TestContactLifecycle(unittest.TestCase):
 		self.assertRaises(single.Stop, single.first_export, self.account, self.person.name, approve=code)
 		self.assertFalse(FakeServer.calls)
 
+	def test_first_export_requires_collection_at_preview_and_approval(self):
+		from davsync.tests.test_contacts import vcf
+
+		for kind in ("group", "individual"):
+			FakeServer.cards["other.vcf"] = ('"v"', vcf("other", "Other", "Person", f"KIND:{kind}"))
+			args = self.account, self.person.name
+			code = single.first_export(*args).split()[-1]
+			with FakeServer.http_listing(complete=False):
+				self.assertRaises(CardDAVError, single.first_export, *args)
+				self.assertRaises(CardDAVError, single.first_export, *args, approve=code)
+			self.assertFalse(FakeServer.calls)
+			self.assertFalse(write_intent.has_unresolved(self.account))
+			self.assertFalse(self.person.reload().carddav_href)
+		with FakeServer.http_listing(complete=True):
+			self.export()
+		self.assertEqual(len(FakeServer.calls), 1)
+		self.assertTrue(self.person.carddav_href)
+
+	def test_missing_collection_after_put_holds_first_export(self):
+		def listing(client):
+			return client.propfind_listing(complete=not FakeServer.calls)
+
+		with patch.object(FakeServer, "list_all", listing):
+			self.assertRaises(CardDAVError, self.export)
+		frappe.db.rollback()
+		self.assertTrue(write_intent.has_unresolved(self.account))
+		self.assertFalse(self.person.reload().carddav_href or self.person.carddav_uid or self.person.carddav_account)
+		self.assertEqual(frappe.db.get_value(write_intent.DOCTYPE, write_intent.intent_name(self.person.name),
+			"status"), "Uncertain")
+		self.assertRaises(CardDAVError, self.export)
+		self.assertEqual(len(FakeServer.calls), 1)
+
 	def test_first_export_rejects_partial_book(self):
 		from davsync.tests.test_carddav_client import entry, multistatus
 		from davsync.carddav.client import CardDAVClient
@@ -527,7 +559,8 @@ class TestContactLifecycle(unittest.TestCase):
 		from davsync.tests.test_contacts import vcf
 
 		FakeServer.cards["team.vcf"] = ('"g"', vcf("group", self.person.first_name, self.person.last_name, "KIND:group"))
-		self.export()
+		with FakeServer.http_listing(complete=True):
+			self.export()
 		self.assertTrue(self.person.carddav_href)
 		self.assertNotEqual(self.person.carddav_uid, "group")
 		self.assertEqual(len(FakeServer.calls), 1)

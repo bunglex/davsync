@@ -324,18 +324,17 @@ class CardDAVClient:
 		changed, deleted, seen = [], [], set()
 		token = ""
 		book = self.collection_url()
-		if not incremental and not members_only and not entries:
-			raise CardDAVError("Missing address book response")
+		full_book = not incremental and not members_only
 		for entry in entries:
 			href = entry["href"]
 			url = urljoin(book, href)
-			if not incremental and not members_only and same_origin(url, book) and clean_path(url) and (
+			if full_book and same_origin(url, book) and clean_path(url) and (
 					clean_path(url).rstrip("/") == clean_path(book).rstrip("/")):
 				validate_href(href)
 				kind = entry["props"].get(qname("d:resourcetype"))
 				if (None in seen or kind is None or entry["status"]
 						or (kind.find("d:collection", NS) is None and not is_address_book(entry))
-						or urlparse(url).query or "#" in href):
+						or "?" in href or "#" in href or any(part in href.lower() for part in FORBIDDEN_IN_HREF)):
 					raise CardDAVError("Invalid address book response")
 				seen.add(None)
 				token = prop_text(entry, "d:sync-token")
@@ -350,6 +349,9 @@ class CardDAVClient:
 			etag = prop_text(entry, "d:getetag")
 			check_validator(etag)
 			changed.append((href, etag))
+		# Valid members alone cannot establish the scope of a depth-one PROPFIND.
+		if full_book and None not in seen:
+			raise CardDAVError("Missing address book response")
 		return changed, deleted, token
 
 	def list_all(self):

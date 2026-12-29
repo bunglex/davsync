@@ -488,6 +488,109 @@ class TestCalendarSync(IntegrationTestCase):
 	def test_series_uid_201(self):
 		self.long_series(201)
 
+	def moved_series(self, count, *, full, cancelled=False):
+		from datetime import datetime, timedelta
+
+		uid = tag()
+		guests = [("guest@example.test", "Guest")]
+		master = vevent(uid, attendees=guests, extra=[f"RRULE:FREQ=HOURLY;COUNT={count}"])
+
+		def exception(index):
+			start = datetime(2026, 7, 15, 10) + timedelta(hours=index)
+			end = start + timedelta(hours=1)
+			key = start.strftime("%Y%m%dT%H%M%S")
+			return vevent(uid, key, end.strftime("%Y%m%dT%H%M%S"), attendees=guests,
+				extra=[f"RECURRENCE-ID;TZID=Europe/Berlin:{key}", "STATUS:CANCELLED"])
+
+		old = self.add(master)
+		self.assertEqual(self.pull()["created"], count)
+		supported = calendar(master, exception(1)) if cancelled else calendar(master)
+		if cancelled:
+			FakeClient.objects[old] = ('"exception"', supported)
+			self.pull()
+		before = sync.known_objects(self.account)
+		fields = ["name", "caldav_uid", "status", "starts_on", "ends_on"]
+
+		def states():
+			return frappe.get_all("Event", filters={"caldav_account": self.account},
+				fields=fields, order_by="name")
+
+		events = states()
+		self.assertEqual(len(events), count)
+		self.assertEqual(sum(e.status == "Cancelled" for e in events), int(cancelled))
+		FakeClient.objects.clear()
+		FakeClient.full, FakeClient.deleted = full, [] if full else [old]
+		new = self.add(master, *(exception(i) for i in range(1000)))
+		frappe.db.set_value("CardDAV Account", self.account, "calendar_sync_token", "prior")
+		checkpoint = ["calendar_sync_token", "calendar_last_sync"]
+		prior = frappe.db.get_value("CardDAV Account", self.account, checkpoint)
+		for _ in range(2):
+			result = self.pull()
+			self.assertEqual((result["limited"], result["failed"], result["cancelled"]), (1, 1, 0))
+			self.assertEqual(sync.known_objects(self.account), before)
+			self.assertEqual(states(), events)
+			self.assertEqual(len(self.events(old)), count)
+			self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, checkpoint), prior)
+			self.assertTrue(frappe.db.get_value("CardDAV Account", self.account, "calendar_last_error"))
+		# A failed move cannot leave a skip marker, even for a retry of the same ETag.
+		retry_etag = '"supported"' if full else FakeClient.objects[new][0]
+		FakeClient.objects[new] = (retry_etag, supported)
+		result = self.pull()
+		self.assertFalse(result["failed"] or result["created"] or result["cancelled"])
+		self.assertEqual(states(), events)
+		self.assertEqual(len(self.events(new)), count)
+		current = sync.known_objects(self.account)
+		self.assertEqual(set(current), {new})
+		self.assertEqual(current[new].etag, retry_etag)
+		self.assertFalse(current[new].failed or current[new].skipped)
+		self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "calendar_sync_token"), "cal-token")
+		self.assertFalse(frappe.db.get_value("CardDAV Account", self.account, "calendar_last_error"))
+		FakeClient.deleted = []
+		self.assertEqual(self.pull()["skipped"], 1)
+		self.assertEqual(states(), events)
+
+	def test_limited_move_full_listing(self):
+		self.moved_series(2, full=True)
+
+	def test_limited_move_delta(self):
+		self.moved_series(2, full=False)
+
+	def test_limited_move_full_listing_at_occurrence_limit(self):
+		self.moved_series(500, full=True)
+
+	def test_limited_move_delta_with_cancelled_exception_at_occurrence_limit(self):
+		self.moved_series(500, full=False, cancelled=True)
+
+	def test_local_failure_during_move_rolls_back_and_retries(self):
+		event = vevent(tag(), attendees=[("guest@example.test", "Guest")], extra=["RRULE:FREQ=DAILY;COUNT=2"])
+		old = self.add(event)
+		self.pull()
+		previous = self.events(old)
+		FakeClient.objects.clear()
+		new = self.add(event)
+		with patch.object(CalendarTarget, "finish_move", side_effect=ValueError("local failure")):
+			self.assertEqual(self.pull()["failed"], 1)
+		self.assertEqual(set(sync.known_objects(self.account)), {old})
+		self.assertEqual(self.events(old), previous)
+		self.assertFalse(self.pull()["failed"])
+		self.assertEqual({e.name for e in self.events(new)}, {e.name for e in previous})
+		self.assertEqual(set(sync.known_objects(self.account)), {new})
+
+	def test_unsupported_at_same_url_keeps_skip_and_deletion_behaviour(self):
+		uid = tag()
+		old = self.add(vevent(uid, attendees=[("guest@example.test", "Guest")]))
+		self.pull()
+		previous = self.events(old)
+		excess = vevent(uid, extra=["RRULE:FREQ=DAILY;COUNT=2"] * 6)
+		FakeClient.objects[old] = ('"limited"', calendar(excess))
+		self.assertEqual(self.pull()["limited"], 1)
+		self.assertTrue(sync.known_objects(self.account)[old].skipped)
+		self.assertEqual(self.pull()["skipped"], 1)
+		self.assertEqual(self.events(old), previous)
+		FakeClient.objects.clear()
+		self.assertEqual(self.pull()["cancelled"], 1)
+		self.assertFalse(sync.known_objects(self.account))
+
 	def test_shortened_series_moves_as_one_and_can_be_refetched(self):
 		uid = "U" * 201
 

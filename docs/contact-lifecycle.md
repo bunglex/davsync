@@ -58,3 +58,11 @@ First export still requires manual approval. When the provider assigns a differe
 Group cards contribute paths, UIDs, versions and validators to the evidence. They cannot own a Contact identity or participate in personal matching or adoption. A valid unrelated group allows export and deletion decisions. Incomplete and conflicting evidence blocks them. Remote Contact deletion remains disabled.
 
 For optional CalDAV, scope Event ownership to the current Calendar Object mappings. While switching, keep old Events and require a complete listing before changing the inventory. Qualify a reused relative filename when possible. The account-wide Event key cannot represent competing collections with the same UID. Hold that case for review. A confirmed move within one collection carries the series, including cancelled occurrences. Recurrence refresh and ignore removal operate only on mapped members. Microsoft Graph uses its own integration.
+
+## Local safeguards for 2E.2.19.6.4
+
+A depth-one CardDAV PROPFIND must identify the requested address book exactly once, even when all returned members are valid. The collection may omit its sync token. An empty book still requires that collection response. Incremental sync reports and the separate CalDAV calendar query can return just members.
+
+If the collection response is absent, duplicated or invalid, repeat the read with complete evidence before deciding a deletion, following a delayed move or approving a first export. A valid unrelated group can stay in the book. If verification fails **after** an approved PUT, keep the unresolved creation intent and the unlinked Contact. Check the returned and requested identities against a complete book and reconcile the original attempt. Restoring a complete listing does not authorise a second PUT. Remote Contact deletion remains disabled.
+
+When a CalDAV series moves within one calendar, an unsupported destination or local save failure holds the checkpoint. The original mapping, appointments and cancelled exceptions remain in place. Correct the destination so that it can be read within the existing recurrence limits, then retry the listing. A successful retry transfers the existing Events to the new URL. An unsupported update at an unchanged URL keeps its normal skip behaviour. These rules do not apply to Microsoft Graph.
