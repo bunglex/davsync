@@ -185,22 +185,10 @@ def first_export(account, contact, *, approve=None):
 		card = push.card_from_contact(doc)
 		push.check_outgoing_addresses(doc, card)
 		client = push.CardDAVClient(account)
-		listed, _, _, full = client.list_all()
-		paths = {path for path, _ in listed}
-		cards = client.multiget(sorted(paths)) if paths else []
-		if not full or len(cards) != len(listed) or {(h, t) for h, t, _ in cards} != set(listed):
-			raise Stop("Incomplete address book. Pull and review before exporting.")
 		inventory = {}
-		uids = set()
-		for path, tag, raw in cards:
-			check_validator(tag)
-			key = client.member_key(path)
-			remote = vcard.plain_card(vcard.parse(raw))
-			if not remote.uid or remote.uid in uids or key in inventory:
-				raise Stop("Review the existing address book identities first.")
-			push.verified_card(raw, remote.uid)
+		for key, (_href, tag, raw, parsed) in push.verified_inventory(client).items():
+			remote = vcard.plain_card(parsed)
 			inventory[key] = (remote.uid, tag, push.proposal_hash(raw))
-			uids.add(remote.uid)
 			if ((card.given.casefold(), card.family.casefold()) == (remote.given.casefold(), remote.family.casefold())
 					or {push.email_key(v) for v, _ in remote.emails} & {push.email_key(v) for v, _ in card.emails}
 					or {push.phone_key(v) for v, _ in remote.phones} & {push.phone_key(v) for v, _ in card.phones}):

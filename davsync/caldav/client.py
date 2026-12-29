@@ -11,10 +11,12 @@ from davsync.carddav.client import (
 	XML_HEADERS,
 	CardDAVClient,
 	CardDAVError,
-	is_collection,
+	clean_path,
 	parse_multistatus,
 	prop_text,
 	qname,
+	same_origin,
+	validate_href,
 	xml_body,
 )
 
@@ -63,9 +65,18 @@ class CalDAVClient(CardDAVClient):
 
 	def list_all(self):
 		self.require_book()
-		token = next(
-			(prop_text(e, "d:sync-token") for e in self.propfind(self.calendar_url, "<d:sync-token/>")), ""
-		)
+		roots = self.propfind(self.calendar_url, "<d:sync-token/><d:resourcetype/>")
+		if len(roots) != 1 or roots[0]["status"]:
+			raise CardDAVError("Invalid calendar collection response")
+		root = roots[0]
+		validate_href(root["href"])
+		url = self.absolute(root["href"])
+		token = prop_text(root, "d:sync-token")
+		kind = root["props"].get(qname("d:resourcetype"))
+		if (not same_origin(url, self.calendar_url) or "?" in url or "#" in url
+				or clean_path(url).rstrip("/") != clean_path(self.calendar_url).rstrip("/")
+				or not (token or is_calendar(root) or (kind is not None and kind.find(qname("d:collection")) is not None))):
+			raise CardDAVError("Cannot verify calendar collection")
 		start = f' start="{utc_stamp(self.since)}"' if self.since else ""
 		body = xml_body(
 			f"<cal:calendar-query {NS_DECLARATIONS}><d:prop><d:getetag/></d:prop>"
@@ -74,11 +85,10 @@ class CalDAVClient(CardDAVClient):
 			"</cal:comp-filter></cal:comp-filter></cal:filter></cal:calendar-query>"
 		)
 		response = self.request("REPORT", self.calendar_url, headers={**XML_HEADERS, "Depth": "1"}, data=body)
-		changed = [
-			(e["href"], prop_text(e, "d:getetag"))
-			for e in parse_multistatus(response)[0]
-			if prop_text(e, "d:getetag") and not is_collection(e)
-		]
+		# A successful, filtered calendar-query may legitimately have no responses.
+		# Every returned member must still have a unique path and a successful ETag.
+		entries, _ = parse_multistatus(response)
+		changed, _, _ = self.inventory(entries, members_only=True)
 		return changed, [], token, True
 
 	def put(self, *args, **kwargs):

@@ -375,3 +375,107 @@ class TestContactLifecycle(unittest.TestCase):
 		normal = raw.replace("original", "assigned").replace("+44 20 7946 0123", "tel:+442079460123")
 		self.assertEqual(expected, push.creation_values(normal.replace("\n", "\r\n")))
 		self.assertNotEqual(expected, push.creation_values(raw.replace(";;2 Test Road", ";Unit B;2 Test Road")))
+
+	def alias_export(self, *, change_alias=False, change_listed=False, duplicate=None):
+		from davsync.carddav.client import CardDAVClient
+
+		client = CardDAVClient(self.account)
+		alias, canonical = BOOK + "provider.EML", BOOK_PATH + "assigned.vcf"
+		cards = {}
+		self.person.append("phone_nos", {"phone": "+442079460123", "is_primary_phone": 1})
+		self.person.save()
+		frappe.db.commit()
+
+		def put(path, raw, validator):
+			self.assertIsNone(validator)
+			FakeServer.calls.append(path)
+			raw = raw.replace(push.vcard.parse(raw).uid, "provider-id")
+			formatted = raw.replace("+442079460123", "+44 20 7946 0123")
+			self.assertNotEqual(raw, formatted)
+			cards[alias] = formatted.replace("Local", "Stranger") if change_alias else formatted
+			cards[canonical] = raw.replace("Local", "Stranger") if change_listed else raw
+			if duplicate:
+				cards[BOOK_PATH + "duplicate.vcf"] = raw.replace("provider-id", duplicate)
+			return alias, '"same"'
+
+		def listing():
+			return [(h, '"same"') for h in cards if h != alias], [], "token", True
+
+		with (
+			patch.object(push, "CardDAVClient", return_value=client),
+			patch.object(client, "put_card", side_effect=put),
+			patch.object(client, "read_card", side_effect=lambda h: (cards[h], '"same"')),
+			patch.object(client, "list_all", side_effect=listing),
+			patch.object(client, "multiget", side_effect=lambda paths: [(h, '"same"', cards[h]) for h in paths]),
+		):
+			if change_alias or change_listed or duplicate:
+				self.assertRaises(CardDAVError, self.export)
+				self.assertFalse(self.person.reload().carddav_href)
+				self.assertTrue(write_intent.has_unresolved(self.account))
+				self.assertRaises(CardDAVError, self.export)
+				push.run_push(self.person.name)
+			else:
+				self.export()
+				self.assertEqual((self.person.carddav_href, self.person.carddav_uid), (canonical, "provider-id"))
+				self.assertFalse(write_intent.has_unresolved(self.account))
+			self.assertEqual(len(FakeServer.calls), 1)
+
+	def test_alias_get_disagrees_with_approved_person(self):
+		self.alias_export(change_alias=True)
+
+	def test_alias_multiget_disagrees_with_approved_person(self):
+		self.alias_export(change_listed=True)
+
+	def test_matching_alias_and_normalised_phone(self):
+		self.alias_export()
+
+	def test_two_canonical_copies_of_assigned_uid(self):
+		self.alias_export(duplicate="provider-id")
+
+	def test_two_new_identities_with_the_approved_details(self):
+		self.alias_export(duplicate="second-id")
+
+	def test_mariadb_rejects_commit_after_put(self):
+		# Return a real MariaDB error at the SQL COMMIT boundary, before
+		# the transaction that links the Contact can become durable.
+		sql = frappe.db.sql
+
+		def reject_commit(query, *args, **kwargs):
+			if FakeServer.calls and str(query).strip().upper() == "COMMIT":
+				return sql("SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Simulated commit failure'")
+			return sql(query, *args, **kwargs)
+
+		with patch.object(frappe.db, "sql", reject_commit):
+			self.assertRaisesRegex(frappe.db.OperationalError, "Simulated commit failure", self.export)
+		frappe.db.rollback()
+		self.assertTrue(write_intent.has_unresolved(self.account))
+		self.assertFalse(self.person.reload().carddav_href)
+		self.assertRaises(CardDAVError, push.push_pending, self.account)
+		self.assertRaises(CardDAVError, self.export)
+		self.assertEqual(len(FakeServer.calls), 1)
+
+	def test_eligible_contact_after_one_hundred_hidden_rows_runs_once(self):
+		from davsync.tests.helpers import use_hooks
+
+		self.export()
+		doc = self.person
+		for i in range(100):
+			hidden = make_contact("Hidden", tag())
+			frappe.db.set_value("Contact", hidden.name, dict(owner="Guest", carddav_account=self.account,
+				carddav_href=BOOK_PATH + f"hidden-{i}.vcf", carddav_uid=tag(), carddav_synced_at=None))
+		doc.designation = "Changed"
+		doc.save()
+		frappe.db.set_value("Contact", doc.name, "carddav_synced_at", None)
+		frappe.db.commit()
+		self.assertEqual(push.pending_contacts(self.account, "Administrator"), [doc.name])
+		use_hooks(self, davsync_contact_adapter=["davsync.tests.test_contacts.SharedByCompany"])
+		frappe.db.set_value("Contact", doc.name, {"owner": "Guest", "company_name": "Shared"})
+		frappe.db.commit()
+		self.assertEqual(push.pending_contacts(self.account, "Administrator"), [doc.name])
+		with patch.object(push, "is_visible", return_value=False):
+			push.push_pending(self.account)
+			self.assertEqual(len(FakeServer.calls), 1)
+		push.push_pending(self.account)
+		push.push_pending(self.account)
+		self.assertEqual(len(FakeServer.calls), 2)
+		self.assertEqual(doc.reload().designation, "Changed")

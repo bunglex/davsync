@@ -590,3 +590,195 @@ class TestAddressCountries(PolicyCase):
 		self.assertEqual(self.decide("Accept"), "Resolved")
 		self.assertEqual(doc.reload().designation, "New")
 		self.assertEqual(policy.active_addresses(doc.name), [doc.address])
+
+
+class TestDeletionEvidence(PolicyCase):
+	def test_locked_href_must_still_match_the_deletion_review(self):
+		doc = self.start()
+		FakeServer.cards.clear()
+		FakeServer.deleted = [self.href]
+		self.pull()
+		# The listing snapshot can predate the transaction's locking read.
+		prior = pull.local_inventory(self.account, FakeServer(self.account).member_key, True)
+		frappe.db.set_value("Contact", doc.name, "carddav_href", "moved.vcf", update_modified=False)
+		with patch.object(pull, "local_inventory", return_value=prior):
+			self.assertRaises(frappe.ValidationError, self.decide, "Archive")
+		self.assertEqual(self.row().status, "Pending")
+		self.assertFalse(doc.reload().archived)
+		self.assertEqual(doc.carddav_href, "moved.vcf")
+
+	def test_unresolved_write_holds_deletion_decisions(self):
+		doc = self.start()
+		FakeServer.cards.clear()
+		FakeServer.deleted = [self.href]
+		self.pull()
+		push.write_intent.reserve_update(
+			self.account, doc.name, doc.carddav_uid, self.href, self.href, doc.carddav_etag, "pending"
+		)
+		for action in ("Keep locally", "Archive"):
+			with self.subTest(action=action):
+				self.assertRaises((CardDAVError, frappe.ValidationError), self.decide, action)
+				self.assertTrue(push.write_intent.pending_update(doc.name))
+				self.assertEqual(self.row().status, "Pending")
+				self.assertFalse(doc.reload().archived or doc.exclude_from_address_book)
+
+	def test_ambiguous_pull_does_not_start_outbound_scan(self):
+		doc = self.start()
+		self.card("Other", "Example", "UID:second")
+		frappe.db.set_value(policy.ACCOUNT, self.account, "sync_token", "prior")
+		with (
+			patch.object(pull, "sync_due", return_value=True),
+			patch.object(pull, "is_job_enqueued", return_value=False),
+			patch.object(frappe.db, "commit"),
+			patch.object(push, "push_pending") as scan,
+		):
+			pull.pull_all()
+		scan.assert_not_called()
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "prior")
+		self.assertTrue(frappe.db.get_value(policy.ACCOUNT, self.account, "last_error"))
+		self.assertEqual(doc.reload().carddav_href, self.href)
+
+	def test_review_disagrees_with_link_holds_checkpoint(self):
+		doc = self.start(HOME)
+		self.edit("99 Example", "100 Example")
+		row = self.row()
+		frappe.db.set_value(policy.ACCOUNT, self.account, "sync_token", "prior")
+		FakeServer.cards.clear()
+		FakeServer.deleted = [self.href]
+		for wrong in ({"resource": "other.vcf"}, {"contact_name": ""}):
+			with self.subTest(wrong=wrong):
+				frappe.db.set_value(policy.REVIEW, row.name,
+					{"resource": self.href, "contact_name": doc.name, **wrong})
+				self.assertRaises(CardDAVError, self.pull)
+				self.assertEqual(row.reload().status, "Pending")
+				self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "prior")
+		self.assertFalse(doc.reload().archived)
+
+	def test_deletion_does_not_accept_another_recycled_path(self):
+		doc = self.start()
+		href = self.card("Other", "Example")
+		self.pull()
+		other = self.contact_at(href)
+		del FakeServer.cards[self.href]
+		FakeServer.deleted = [self.href]
+		self.pull()
+		etag, raw = FakeServer.cards[href]
+		FakeServer.cards[href] = etag, raw.replace(other.carddav_uid, "replacement")
+		for action in ("Keep locally", "Archive"):
+			with self.subTest(action=action):
+				self.assertRaises(CardDAVError, self.decide, action)
+				self.assertEqual(self.row().status, "Pending")
+				self.assertFalse(doc.reload().archived or doc.exclude_from_address_book)
+
+	def test_persist_review_before_token_and_retry_once(self):
+		self.start()
+		frappe.db.set_value(policy.ACCOUNT, self.account, "sync_token", "prior")
+		FakeServer.cards.clear()
+		FakeServer.deleted = [self.href.rsplit("/", 1)[1]]
+		with patch.object(policy, "queue", side_effect=RuntimeError("review save failed")):
+			self.assertRaises(RuntimeError, self.pull)
+		self.assertFalse(policy.pending(self.account))
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "prior")
+		self.pull()
+		self.pull()
+		self.assertEqual(frappe.db.count(policy.REVIEW, {"account": self.account, "status": "Pending"}), 1)
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "token-next")
+
+	def test_incremental_aliases_queue_once_before_checkpoint(self):
+		from davsync.carddav.client import CardDAVClient
+		from davsync.tests.test_carddav_client import gone, multistatus
+		from davsync.tests.test_contacts import BOOK, BOOK_PATH
+
+		doc = self.start()
+		key = self.href.removeprefix(BOOK_PATH)
+		client = CardDAVClient(self.account)
+		for index, href in enumerate((key, BOOK + key, self.href.replace(".vcf", "%2Evcf"))):
+			token = f"next-{index}"
+			with self.subTest(href=href), patch.object(pull, "CardDAVClient", return_value=client), patch.object(
+				client, "request", return_value=multistatus(gone(href), token=token)
+			):
+				self.pull()
+				self.assertEqual(frappe.db.count(policy.REVIEW, {"account": self.account, "status": "Pending"}), 1)
+				row = self.row()
+				self.assertEqual((row.reason, row.contact_name, row.remote_uid), ("Remote deletion", doc.name, doc.carddav_uid))
+				self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), token)
+				self.assertFalse(doc.reload().archived)
+
+	def test_unchanged_full_alias_is_not_a_deletion(self):
+		doc = self.start()
+		FakeServer.full = True
+		alias = self.href.replace(".vcf", "%2Evcf")
+		FakeServer.cards[alias] = FakeServer.cards.pop(self.href)
+		with patch.object(FakeServer, "multiget", side_effect=AssertionError("unchanged")):
+			self.assertEqual(self.pull()["skipped"], 1)
+		self.assertFalse(policy.pending(self.account))
+		self.assertEqual(doc.reload().carddav_href, self.href)
+
+	def test_review_alias_withdrawn_on_deletion(self):
+		self.start("EMAIL:duplicate@example.test")
+		href = self.card("Other", "Person", "EMAIL:duplicate@example.test")
+		self.pull()
+		row = self.row()
+		self.assertEqual(row.reason, "Possible duplicate")
+		del FakeServer.cards[href]
+		FakeServer.deleted = [href.rsplit("/", 1)[1]]
+		self.pull()
+		self.assertEqual(row.reload().status, "Withdrawn")
+
+	def test_local_path_collision_holds_checkpoint(self):
+		doc = self.start()
+		href = self.card("Other", "Example")
+		self.pull()
+		second = self.contact_at(href)
+		frappe.db.set_value("Contact", second.name, "carddav_href", self.href.replace(".vcf", "%2Evcf"))
+		frappe.db.set_value(policy.ACCOUNT, self.account, "sync_token", "prior")
+		FakeServer.cards.clear()
+		FakeServer.deleted = [self.href]
+		self.assertRaises(CardDAVError, self.pull)
+		self.assertFalse(policy.pending(self.account))
+		self.assertFalse(doc.reload().archived)
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "prior")
+
+	def test_deletion_decisions_need_complete_unique_identity_evidence(self):
+		from davsync.tests.test_contacts import vcf
+
+		doc = self.start()
+		FakeServer.cards.clear()
+		FakeServer.deleted = [self.href]
+		self.pull()
+		before = tuple(doc.get(k) for k in push.UNLINK_FIELDS)
+		raw = vcf("another", "Different", "Person")
+		one = ("a.vcf", '"a"', raw)
+		alias = self.href.replace(".vcf", "%2Evcf")
+		cases = [
+			[("a.vcf", '"a"', raw.replace("UID:another\r\n", ""))],
+			[("a.vcf", '"a"', raw.replace("UID:", f"UID:{doc.carddav_uid}\r\nUID:"))],
+			[one, ("b.vcf", '"b"', raw)],
+			[one, ("%61.vcf", '"b"', raw.replace("another", "second"))],
+			[(alias, '"a"', raw)],
+			[("a.vcf", '"changed"', raw)],
+			[one, one],
+		]
+		for action in ("Archive", "Keep locally"):
+			for i, cards in enumerate(cases):
+				listed = [(h, t) for h, t, _ in cards]
+				if i >= 5:
+					listed = [one[:2]]
+				with self.subTest(action=action, case=i), patch.object(
+					FakeServer, "list_all", return_value=(listed, [], "new", True)
+				), patch.object(FakeServer, "multiget", return_value=cards):
+					self.assertRaises((frappe.ValidationError, CardDAVError), self.decide, action)
+					self.assertEqual(self.row().status, "Pending")
+					self.assertFalse(doc.reload().archived or doc.exclude_from_address_book)
+					self.assertEqual(tuple(doc.get(k) for k in push.UNLINK_FIELDS), before)
+
+	def test_ambiguous_download_blocks_deletion_review_and_token(self):
+		doc = self.start()
+		FakeServer.cards.clear()
+		FakeServer.deleted = [self.href]
+		self.card("Unrelated", "Example", "UID:second")
+		frappe.db.set_value(policy.ACCOUNT, self.account, "sync_token", "prior")
+		self.assertTrue(self.pull()["failed"])
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "prior")
+		self.assertFalse(policy.pending(self.account))
+		self.assertFalse(doc.reload().archived)

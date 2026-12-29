@@ -31,9 +31,9 @@ class TestProtectedCreation(TestCase):
 		self.text = REMOTE.replace("ActualUID", "provisional")
 		self.card = vcard.parse(self.text)
 		self.client.put_card.return_value = LOCATION, ""
-		self.client.reconcile_card.return_value = (
-			CANONICAL, '"actual"', REMOTE
-		)
+		self.client.read_card.return_value = REMOTE, '"actual"'
+		self.client.list_all.return_value = [(CANONICAL, '"actual"')], [], "", True
+		self.client.multiget.return_value = [(CANONICAL, '"actual"', REMOTE)]
 
 		for name in ("write_intent", "store", "now_datetime"):
 			patcher = patch.object(push, name)
@@ -51,6 +51,8 @@ class TestProtectedCreation(TestCase):
 
 	def test_actual_remote_identity_is_stored(self):
 		self.assertEqual(self.create(), "created")
+		self.client.read_card.assert_called_once_with(LOCATION)
+		self.client.multiget.assert_called_once_with([CANONICAL])
 
 		values = self.store.call_args.args[1]
 
@@ -67,6 +69,17 @@ class TestProtectedCreation(TestCase):
 		self.assertRaises(push.CardDAVError, self.create)
 		self.write_intent.mark_uncertain.assert_called_once()
 		self.store.assert_not_called()
+
+	def test_uid_must_be_inside_the_single_card(self):
+		outside = REMOTE.replace("UID:ActualUID\n", "") + "UID:ActualUID\n"
+		for alias, listed in ((outside, REMOTE), (REMOTE, outside)):
+			self.client.read_card.return_value = alias, '"actual"'
+			self.client.multiget.return_value = [(CANONICAL, '"actual"', listed)]
+			with self.subTest(alias=alias), self.assertRaises(push.CardDAVError):
+				self.create()
+		self.store.assert_not_called()
+		self.write_intent.complete.assert_not_called()
+		self.assertEqual(self.write_intent.mark_uncertain.call_count, 2)
 
 	def test_failed_reservation_prevents_put(self):
 		self.write_intent.reserve.side_effect = (
@@ -96,12 +109,13 @@ class TestProtectedCreation(TestCase):
 		self.assertRaises(ResourceNotFound, self.create)
 		self.client.put_card.assert_called_once_with(HREF, self.text, None)
 		self.client.reconcile_card.assert_not_called()
+		self.client.read_card.assert_not_called()
 		self.write_intent.mark_uncertain.assert_called_once()
 		self.write_intent.complete.assert_not_called()
 		self.store.assert_not_called()
 
 	def test_failed_reconciliation_retains_reservation(self):
-		self.client.reconcile_card.side_effect = (
+		self.client.multiget.side_effect = (
 			RuntimeError("identity unresolved")
 		)
 
@@ -122,6 +136,7 @@ class TestProtectedCreation(TestCase):
 
 		self.client.put_card.assert_called_once()
 		self.client.reconcile_card.assert_not_called()
+		self.client.read_card.assert_not_called()
 		self.store.assert_not_called()
 
 	def test_failed_local_store_does_not_complete(self):

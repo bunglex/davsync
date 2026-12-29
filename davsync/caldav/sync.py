@@ -1,4 +1,5 @@
 from collections import Counter
+from functools import partial
 from zoneinfo import ZoneInfo
 
 import frappe
@@ -15,6 +16,7 @@ from davsync.caldav.ignores import (
 	series_uid,
 )
 from davsync.caldav.target import get_target
+from davsync.carddav.client import CardDAVError, checked_downloads, index_listing, member_key, member_url
 from davsync.carddav.pull import failure_trace, is_mass_archive, job_running
 from davsync.guard import trusted
 from davsync.settings import self_emails as configured_self_emails
@@ -127,17 +129,6 @@ def known_objects(account):
 	return {row.href: row for row in rows}
 
 
-def failed_hrefs(account):
-	return frappe.get_all("Calendar Object", filters={"account": account, "failed": 1}, pluck="href")
-
-
-def stale_hrefs(account):
-	"""Objects whose etag was cleared (e.g. a series shown again); fetched on the next sync."""
-	return frappe.get_all(
-		"Calendar Object", filters={"account": account, "etag": ("is", "not set")}, pluck="href"
-	)
-
-
 def remember(account, href, etag, failed=False, error=None):
 	values = {"etag": etag, "failed": int(failed), "skipped": int(bool(error)), "error": error}
 	name = frappe.db.get_value("Calendar Object", {"account": account, "href": href})
@@ -153,13 +144,65 @@ def forget(account, href):
 	frappe.db.delete("Calendar Object", {"account": account, "href": href})
 
 
-def needs_fetch(href, etag, known, fresh, full):
+def needs_fetch(href, etag, known, fresh):
 	row = known.get(href)
 	if row and row.skipped and etag and row.etag == etag:
 		return False
 	if fresh or not etag or not row:
 		return True
-	return row.etag != etag or bool(full and row.failed)
+	return row.etag != etag or bool(row.failed)
+
+
+def validate_calendar(text, tz):
+	"""An incomplete VEVENT must never become an empty set of occurrences."""
+	lines = [line.strip().upper() for line in ical.unfold(text).splitlines() if line.strip()]
+	events = ical.components(text, "VEVENT")
+	if (not events or lines[0] != "BEGIN:VCALENDAR" or lines[-1] != "END:VCALENDAR"
+			or lines.count("BEGIN:VCALENDAR") != 1 or lines.count("END:VCALENDAR") != 1
+			or lines.count("BEGIN:VEVENT") != len(events) or lines.count("END:VEVENT") != len(events)):
+		raise CardDAVError("Incomplete calendar object")
+	uids, occurrences = set(), set()
+	for event in events:
+		props = [ical.parse_line(line) for line in event]
+		ids = [p.value.strip() for p in props if p.name == "UID"]
+		if len(ids) != 1 or not ids[0]:
+			raise CardDAVError("Incomplete calendar event")
+		uids.add(ids[0])
+		dates = {}
+		for prop in props:
+			if prop.name not in ("DTSTART", "DTEND", "RECURRENCE-ID"):
+				continue
+			try:
+				value, = ical.parse_times(prop, tz)
+			except (ValueError, OverflowError):
+				raise CardDAVError("Invalid calendar event time") from None
+			if prop.name in dates:
+				raise CardDAVError("Duplicate calendar event time")
+			dates[prop.name] = value
+		occurrence = dates.get("RECURRENCE-ID")
+		if "DTSTART" not in dates or occurrence in occurrences:
+			raise CardDAVError("Missing start or duplicate calendar occurrence")
+		occurrences.add(occurrence)
+	if len(uids) != 1:
+		raise CardDAVError("Ambiguous calendar object")
+	return uids.pop()
+
+
+def download_objects(client, key, expected, context, retained):
+	"""Preflight the complete batch, including explicit recurrence refreshes."""
+	hrefs = [href for href, _etag in expected.values()]
+	cards = checked_downloads(key, expected, client.multiget(hrefs) if hrefs else [])
+	uids = set()
+	for href, _etag, text in cards:
+		uid = validate_calendar(text, context.tz)
+		# A second URL may only take over a UID when the old URL is gone.
+		if uid in uids or (retained and any(
+			row.caldav_href in retained and key(row.caldav_href) != key(href)
+			for row in get_target().series(context.account, uid)
+		)):
+			raise CardDAVError("Duplicate calendar object UID")
+		uids.add(uid)
+	return cards
 
 
 def pull(account: str, initial: bool = False) -> Counter:
@@ -167,47 +210,68 @@ def pull(account: str, initial: bool = False) -> Counter:
 	settings = frappe.db.get_value(
 		"CardDAV Account",
 		account,
-		["calendar_sync_token", "calendar_fresh", "calendar_url_changed"],
+		["calendar_sync_token", "calendar_fresh", "calendar_url_changed", "calendar_url"],
 		as_dict=True,
 	)
-	fresh = initial or bool(settings.calendar_fresh)
+	fresh = initial or bool(settings.calendar_fresh or settings.calendar_url_changed)
 	changed, deleted, new_token, full = client.sync(None if fresh else settings.calendar_sync_token or None)
+	if (fresh and not full) or (full and deleted):
+		raise CardDAVError("Expected a complete calendar listing")
+	key = partial(member_key, settings.calendar_url)
+	listed, gone = index_listing(key, changed, deleted)
 	known = known_objects(account)
-	etags = dict(changed)
-	todo = [href for href, etag in changed if needs_fetch(href, etag, known, fresh, full)]
+	# A switched calendar has its own namespace. Never fetch or cancel old URLs
+	# against the new collection, even for objects flagged for a forced refresh.
+	by_path = {} if settings.calendar_url_changed else {key(h): row for h, row in known.items()}
+	if not settings.calendar_url_changed and len(by_path) != len(known):
+		raise CardDAVError("Ambiguous calendar mapping")
+	todo = {
+		path: (href, etag) for path, (href, etag) in listed.items()
+		if needs_fetch(path, etag, by_path, fresh)
+	}
 	counts = Counter(skipped=len(changed) - len(todo))
-	gone_now = set(deleted)
-	stale = [h for h in stale_hrefs(account) if h not in etags and h not in gone_now]
-	todo += stale
+	if not full:
+		for path, row in by_path.items():
+			if (row.failed or not row.etag) and path not in listed and path not in gone:
+				todo[path] = (row.href, None)
 	context = Context(account)
-	fetched = set()
-	for href, etag, text in client.multiget(todo) if todo else []:
-		fetched.add(href)
-		counts.update(pull_one(context, href, etag or etags.get(href), text))
-	gone = set(deleted) | (set(stale) - fetched)
+	retained = {row.href for path, row in by_path.items() if path not in gone and (not full or path in listed)}
+	cards = download_objects(client, key, todo, context, retained)
+	mapped = set()
+	for href, etag, text in cards:
+		# Keep the existing raw mapping for an equivalent URL.
+		row = by_path.get(key(href))
+		if row:
+			href = row.href
+		elif href in known or get_target().existing(account, href):
+			# A relative filename can also belong to a retained Event from
+			# another calendar. Qualify the new mapping before looking up occurrences.
+			href = member_url(settings.calendar_url, href)
+		mapped.add(href)
+		counts.update(pull_one(context, href, etag, text))
 	blocking, notes = [], []
-	if full:
-		missing = {href for href in known if href not in etags}
+	if counts["failed"]:
+		blocking.append(_("{0} calendar objects could not be synced; see Error Log.").format(counts["failed"]))
+	if full and not blocking:
+		missing = by_path.keys() - listed.keys()
 		if settings.calendar_url_changed:
-			for href in missing:
+			old = known.keys() - mapped
+			for href in old:
 				forget(account, href)
-			if missing:
+			if old:
 				notes.append(
-					_("Calendar changed: {0} appointments of the previous calendar were kept.").format(
-						len(missing)
-					)
+					_("Calendar changed: {0} appointments of the previous calendar were kept.").format(len(old))
 				)
 		elif is_mass_archive(len(missing), len(known)):
 			blocking.append(_("Full listing would cancel {0} appointments — skipped.").format(len(missing)))
 		else:
 			gone |= missing
-	for href in gone:
-		counts["cancelled"] += cancel_href(account, href)
-		forget(account, href)
-	if counts["failed"]:
-		notes.append(_("{0} calendar objects could not be synced; see Error Log.").format(counts["failed"]))
 	values = {"calendar_last_error": " ".join(blocking + notes)}
 	if not blocking:
+		for path in gone:
+			if row := by_path.get(path):
+				counts["cancelled"] += cancel_href(account, row.href)
+				forget(account, row.href)
 		values.update(
 			calendar_sync_token=new_token,
 			calendar_last_sync=now_datetime(),
@@ -219,15 +283,26 @@ def pull(account: str, initial: bool = False) -> Counter:
 
 
 def refresh_recurring(account):
-	hrefs = get_target().recurring_hrefs(account)
-	return refetch(account, [*hrefs, *failed_hrefs(account)])
+	# Old Events survive switching calendars. Only current mappings can
+	# authorise a fetch, and only after the new collection has been listed.
+	if frappe.db.get_value("CardDAV Account", account, "calendar_url_changed"):
+		return Counter()
+	known = known_objects(account)
+	hrefs = set(get_target().recurring_hrefs(account))
+	return refetch(account, [href for href, row in known.items() if row.failed or href in hrefs])
 
 
 def refetch(account, hrefs):
-	hrefs = list(dict.fromkeys(hrefs))
 	counts = Counter()
+	if not hrefs:
+		return counts
+	url = frappe.db.get_value("CardDAV Account", account, "calendar_url")
+	key = partial(member_key, url)
+	expected = {}
+	for href in hrefs:
+		expected.setdefault(key(href), (href, None))
 	context = Context(account)
-	for href, etag, text in CalDAVClient(account).multiget(hrefs) if hrefs else []:
+	for href, etag, text in download_objects(CalDAVClient(account), key, expected, context, known_objects(account)):
 		counts.update(pull_one(context, href, etag, text))
 	return counts
 

@@ -227,6 +227,173 @@ class TestCalendarSync(IntegrationTestCase):
 		self.assertEqual((account.calendar_fresh, account.calendar_url_changed), (1, 1))
 		self.assertFalse(account.calendar_sync_token)
 
+	def test_partial_full_listing_preserves_denied_event_and_checkpoint(self):
+		from davsync.caldav.client import CalDAVClient
+		from davsync.carddav.client import CardDAVError
+		from davsync.tests.test_caldav_client import multistatus
+		from davsync.tests.test_carddav_client import entry
+
+		visible, denied = [self.add(vevent(tag(), attendees=[("x@example.test", "X")])) for _ in range(2)]
+		self.assertEqual(self.pull()["created"], 2)
+		before = self.events(denied)
+		account = frappe.get_doc("CardDAV Account", self.account)
+		old = account.calendar_last_sync
+		client = CalDAVClient(self.account)
+		tag_value = FakeClient.objects[visible][0]
+		for denied_response in (entry(denied, "", "403 Denied"), entry(denied),
+			f"<d:response><d:href>{denied}</d:href><d:status>HTTP/1.1 403 Denied</d:status></d:response>"):
+			token = multistatus(entry(CALENDAR_PATH, "<d:sync-token>bad</d:sync-token>"))
+			listing = multistatus(entry(visible, f"<d:getetag>{tag_value}</d:getetag>"), denied_response)
+			with self.subTest(response=denied_response), patch.object(
+				sync, "CalDAVClient", return_value=client
+			), patch.object(client, "request", side_effect=[token, listing]), patch.object(
+				client, "multiget", side_effect=FakeClient(self.account).multiget
+			):
+				self.assertRaises(CardDAVError, sync.pull, self.account, initial=True)
+				self.assertEqual(self.events(denied), before)
+				self.assertIn(denied, sync.known_objects(self.account))
+				self.assertEqual((account.reload().calendar_sync_token, account.calendar_last_sync), ("cal-token", old))
+
+	def test_bad_download_holds_absences_and_mapping(self):
+		from davsync.carddav.client import CardDAVError
+
+		old = self.add(vevent(tag(), attendees=[("x@example.test", "X")]))
+		self.pull()
+		FakeClient.objects.pop(old)
+		path = self.add(vevent(tag(), attendees=[("y@example.test", "Y")]))
+		etag, text = FakeClient.objects[path]
+		item = (path, etag, text)
+		frappe.db.set_value("CardDAV Account", self.account, "calendar_sync_token", "prior")
+		for batch in ([], [item, item], [(path, "", text)], [(path, '"changed"', text)],
+			[(old, etag, text)], [(path, etag, "BEGIN:VCALENDAR")], [(path, etag, text.replace("UID:", "X:"))],
+			[(path, etag, calendar(vevent("one"), vevent("one")))],
+			[(path, etag, calendar(vevent("one", start="invalid")))]):
+			with self.subTest(size=len(batch)), patch.object(FakeClient, "multiget", return_value=batch):
+				self.assertRaises(CardDAVError, self.pull)
+				self.assertEqual(self.events(old)[0].status, "Open")
+				self.assertIn(old, sync.known_objects(self.account))
+				self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "calendar_sync_token"), "prior")
+
+	def test_partial_refetch_cannot_cancel_an_existing_event(self):
+		from davsync.carddav.client import CardDAVError
+
+		href = self.add(vevent(tag(), attendees=[("x@example.test", "X")]))
+		self.pull()
+		original = self.events(href)
+		cancelled = calendar(vevent(tag(), extra=["STATUS:CANCELLED"]))
+		with patch.object(FakeClient, "multiget", return_value=[(href, '"different"', cancelled)]):
+			self.assertRaises(CardDAVError, sync.refetch, self.account, [href, CALENDAR_PATH + "missing.ics"])
+		self.assertEqual(self.events(href), original)
+		self.assertEqual(sync.known_objects(self.account)[href].etag, FakeClient.objects[href][0])
+
+	def test_failed_delta_retries_before_deletion_and_checkpoint(self):
+		href = self.add(vevent(tag(), attendees=[("x@example.test", "X")]))
+		self.pull()
+		FakeClient.objects.pop(href)
+		FakeClient.full, FakeClient.deleted = False, [href]
+		new = self.add(vevent(tag(), attendees=[("y@example.test", "Y")]))
+		frappe.db.set_value("CardDAV Account", self.account, "calendar_sync_token", "prior")
+		with patch.object(sync, "apply_object", side_effect=ValueError("local save failed")):
+			for _ in range(2):
+				self.assertEqual(self.pull()["failed"], 1)
+				self.assertIn(href, sync.known_objects(self.account))
+				self.assertEqual(self.events(href)[0].status, "Open")
+				self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "calendar_sync_token"), "prior")
+		counts = self.pull()
+		self.assertEqual((counts["created"], counts["cancelled"]), (1, 1))
+		self.assertEqual(self.events(new)[0].status, "Open")
+		self.assertFalse(sync.known_objects(self.account)[new].failed)
+		self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "calendar_sync_token"), "cal-token")
+
+	def test_calendar_alias_is_not_absent_and_delta_deletion_cancels_once(self):
+		href = self.add(vevent(tag(), attendees=[("x@example.test", "X")]))
+		self.pull()
+		alias = href.split("/")[-1].replace(".ics", "%2Eics")
+		FakeClient.objects[alias] = FakeClient.objects.pop(href)
+		self.assertEqual(self.pull()["cancelled"], 0)
+		self.assertEqual(self.events(href)[0].status, "Open")
+		FakeClient.objects.clear()
+		FakeClient.full, FakeClient.deleted = False, [alias]
+		self.assertEqual(self.pull()["cancelled"], 1)
+		self.assertEqual(self.pull()["cancelled"], 0)
+
+	def test_duplicate_uid_at_unchanged_path_holds_other_absences_until_a_real_move(self):
+		from davsync.carddav.client import CardDAVError
+
+		event = vevent(tag(), attendees=[("x@example.test", "X")])
+		first = self.add(event)
+		missing = self.add(vevent(tag(), attendees=[("y@example.test", "Y")]))
+		self.pull()
+		before = self.events(first)
+		FakeClient.objects.pop(missing)
+		second = self.add(event)
+		frappe.db.set_value("CardDAV Account", self.account, "calendar_sync_token", "prior")
+		self.assertRaises(CardDAVError, self.pull)
+		self.assertEqual(self.events(first), before)
+		self.assertEqual(self.events(missing)[0].status, "Open")
+		self.assertNotIn(second, sync.known_objects(self.account))
+		self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "calendar_sync_token"), "prior")
+		FakeClient.objects.pop(first)
+		self.assertEqual(self.pull()["cancelled"], 1)
+		self.assertEqual(self.events(second)[0].name, before[0].name)
+		self.assertEqual(self.events(second)[0].status, "Open")
+		self.assertEqual(self.events(missing)[0].status, "Cancelled")
+
+	def test_changed_calendar_keeps_previous_even_if_stale(self):
+		href = self.add(vevent(tag(), attendees=[("x@example.test", "X")]))
+		self.pull()
+		sync.remember(self.account, href, "")
+		account = frappe.get_doc("CardDAV Account", self.account)
+		account.calendar_url = CALENDAR.replace("work", "other")
+		account.save()
+		FakeClient.objects.clear()
+		self.assertEqual(self.pull()["cancelled"], 0)
+		self.assertEqual(self.events(href)[0].status, "Open")
+		self.assertNotIn(href, sync.known_objects(self.account))
+		self.assertFalse(account.reload().calendar_url_changed)
+
+	def test_changed_calendar_reusing_a_relative_url_keeps_the_old_series(self):
+		href = "meeting.ics"
+		people = [("x@example.test", "X")]
+		FakeClient.objects[href] = ('"old"', calendar(
+			vevent(tag(), attendees=people, extra=["RRULE:FREQ=WEEKLY;COUNT=2"])))
+		self.assertEqual(self.pull()["created"], 2)
+		before = self.events(href)
+		account = frappe.get_doc("CardDAV Account", self.account)
+		account.calendar_url = CALENDAR.replace("work", "other")
+		account.save()
+		FakeClient.objects[href] = ('"new"', calendar(vevent(tag(), attendees=people)))
+		with patch.object(FakeClient, "multiget") as fetch:
+			sync.refresh_recurring(self.account)
+			fetch.assert_not_called()
+		counts = self.pull()
+		self.assertEqual((counts["created"], counts["cancelled"]), (1, 0))
+		self.assertEqual(self.events(href), before)
+		self.assertEqual(self.events(account.calendar_url + href)[0].status, "Open")
+		with patch.object(FakeClient, "multiget") as fetch:
+			sync.refresh_recurring(self.account)
+			fetch.assert_not_called()
+		FakeClient.objects.clear()
+		self.assertEqual(self.pull()["cancelled"], 1)
+		self.assertEqual(self.events(href), before)
+
+	def test_current_recurring_series_still_refreshes(self):
+		href = self.add(vevent(tag(), attendees=[("x@example.test", "X")],
+			extra=["RRULE:FREQ=WEEKLY;COUNT=2"]))
+		self.assertEqual(self.pull()["created"], 2)
+		with patch.object(FakeClient, "multiget", wraps=FakeClient(self.account).multiget) as fetch:
+			sync.refresh_recurring(self.account)
+			fetch.assert_called_once_with([href])
+		self.assertEqual(len(self.events(href)), 2)
+
+	def test_complete_empty_calendar_cancels_missing_event(self):
+		href = self.add(vevent(tag(), attendees=[("x@example.test", "X")]))
+		self.pull()
+		FakeClient.objects.clear()
+		self.assertEqual(self.pull()["cancelled"], 1)
+		self.assertEqual(self.events(href)[0].status, "Cancelled")
+		self.assertNotIn(href, sync.known_objects(self.account))
+
 
 class TestEventUidIndex(IntegrationTestCase):
 	def make_event(self, account, uid):

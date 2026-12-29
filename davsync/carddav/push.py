@@ -18,6 +18,8 @@ from davsync.carddav.client import (
 	ResourceNotFound,
 	TransportError,
 	check_validator,
+	checked_downloads,
+	index_listing,
 )
 
 MAX_PUSH_PASSES = 3
@@ -311,7 +313,8 @@ def pending_contacts(account, owner):
 			or modified > carddav_synced_at + interval {pull.PENDING_SLACK_SECONDS} second)
 		and carddav_account = %s and ifnull(carddav_href, '') != ''
 		and archived = 0 and exclude_from_address_book = 0
-		order by modified asc""", (account,), pluck=True,
+		and ({get_adapter().visible_condition(owner)})
+		order by modified asc, name asc""", (account,), pluck=True,
 	)
 	due = (name for name in rows if not policy.held(account, name)
 		and not frappe.cache.get_value(failed_key(name)) and not is_job_enqueued(push_job(name)))
@@ -401,6 +404,24 @@ def creation_values(text):
 	return values
 
 
+def verified_inventory(client):
+	"""Complete evidence for a deletion decision or a first export."""
+	changed, deleted, _token, full = client.list_all()
+	if not full or deleted:
+		raise CardDAVError("Expected a complete address book listing")
+	listed, _ = index_listing(client.member_key, changed)
+	paths = [href for href, _tag in changed]
+	cards = checked_downloads(client.member_key, listed, client.multiget(paths) if paths else [])
+	result, uids = {}, set()
+	for href, etag, text in cards:
+		card = verified_card(text)
+		if card.uid in uids:
+			raise CardDAVError("Duplicate UID in address book")
+		result[client.member_key(href)] = (href, etag, text, card)
+		uids.add(card.uid)
+	return result
+
+
 def create_card(client, account, doc, href, card, text, *, inventory):
 	"""Create once, then reconcile a new provider identity against the approved book."""
 	uids = {uid for uid, _, _ in inventory.values()}
@@ -418,19 +439,28 @@ def create_card(client, account, doc, href, card, text, *, inventory):
 		if client.member_key(location) in inventory:
 			raise CardDAVError("Returned location already existed. Reconcile before retrying.")
 
-		remote_href, remote_etag, remote_text = (
-			client.reconcile_card(location)
-		)
-		remote = vcard.parse(remote_text)
-		check_validator(remote_etag)
-		if not remote.uid or not remote_href:
-			raise CardDAVError("Missing identity on creation. Reconcile before retrying.")
-		verified_card(remote_text, remote.uid)
+		# A Location can be a readable alias. Neither its validator nor its UID
+		# proves that the GET and the canonical listing describe the same person.
+		body, version = client.read_card(location)
+		check_validator(version)
+		alias = verified_card(body)
 		if put_etag:
 			check_validator(put_etag)
-		if (remote.uid in uids or client.member_key(remote_href) in inventory
-				or (put_etag and put_etag != remote_etag) or creation_values(remote_text) != approved):
+		if (alias.uid in uids or (put_etag and put_etag != version)
+				or creation_values(body) != approved):
 			raise CardDAVError("Created card differs from the approved export. Reconcile before retrying.")
+		book = verified_inventory(client)
+		matches = [key for key, (_, _, _, item) in book.items() if item.uid == alias.uid]
+		location_key = client.member_key(location)
+		if (len(matches) != 1 or matches[0] in inventory
+				or (location_key in book and matches[0] != location_key)):
+			raise CardDAVError("Cannot uniquely locate the created contact. Reconcile before retrying.")
+		remote_href, remote_etag, remote_text, remote = book[matches[0]]
+		if remote_etag != version or creation_values(remote_text) != approved:
+			raise CardDAVError("Listed card differs from the approved export. Reconcile before retrying.")
+		if any(key != matches[0] and key not in inventory and creation_values(raw) == approved
+				for key, (_, _, raw, _) in book.items()):
+			raise CardDAVError("Multiple new contacts match the approved export. Reconcile before retrying.")
 		# The stored spelling may be absolute, relative or percent encoded.
 		locations = {client.member_key(h) for h in (location, remote_href)}
 		linked = frappe.db.get_values("Contact", {"carddav_account": account, "name": ["!=", doc.name],
@@ -717,15 +747,15 @@ def check_location(account, doc, href):
 		raise CardDAVError("Contact location is linked to a different record")
 
 
-def verified_card(text, uid):
+def verified_card(text, uid=None, *, allow_group=False):
 	card = vcard.parse(text)
 	props = vcard.parse_props(card.raw)
 	if (
-		card.uid != uid
-		or card.kind == "group"
+		not card.uid or (uid is not None and card.uid != uid)
+		or (card.kind == "group" and not allow_group)
 		or sum(p.name == "UID" for p in props) != 1
-		or [(p.name, p.value.upper()) for p in props if p.name in ("BEGIN", "END")]
-		!= [("BEGIN", "VCARD"), ("END", "VCARD")]
+		or props[0].line.upper() != "BEGIN:VCARD" or props[-1].line.upper() != "END:VCARD"
+		or any(p.name in ("BEGIN", "END") for p in props[1:-1])
 	):
 		raise CardDAVError("Expected a single contact with the verified UID")
 	return card

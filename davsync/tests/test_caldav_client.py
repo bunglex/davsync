@@ -100,6 +100,20 @@ class TestCalDAVClient(IntegrationTestCase):
 		self.assertIn('start="20260630T220000Z"', body)
 		self.assertIn("cal:calendar-query", body)
 
+	def test_empty_calendar_query_is_complete(self):
+		token = multistatus(entry(CALENDAR, "<d:sync-token>empty</d:sync-token>"))
+		with self.patched([token, multistatus()]):
+			self.assertEqual(self.client.sync(None), ([], [], "empty", True))
+
+	def test_invalid_collection_must_not_look_like_an_empty_calendar(self):
+		kind = "<d:resourcetype><d:collection/></d:resourcetype>"
+		token = multistatus(entry(CALENDAR, "<d:sync-token>tok</d:sync-token>"))
+		wrong = multistatus(entry(CALENDAR + "other/", "<d:sync-token>tok</d:sync-token>"))
+		for responses in ([wrong, multistatus()], [multistatus(), multistatus()],
+				[token, multistatus(entry(CALENDAR, kind))]):
+			with self.patched(responses), self.assertRaises(CardDAVError):
+				self.client.sync(None)
+
 	def test_sync_collection_with_token(self):
 		response = multistatus(
 			entry("/remote.php/dav/calendars/alice/business/1.ics", '<d:getetag>"e2"</d:getetag>'),

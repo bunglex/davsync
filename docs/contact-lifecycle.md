@@ -40,3 +40,11 @@ First-export approval also covers the canonical inventory, UIDs, validators and 
 A local Address change for a visible linked push recipient marks the Contact pending in the same transaction using the existing empty sync timestamp. This preserves Contact.modified, the accepted vCard and remote identity. A lost job or failed pre-write read can then be picked up by a later scheduled scan after backoff. The account lock, pending intent checks and batch limit still apply. The marker applies to new changes. There is no bulk marking of previously saved records.
 
 Incoming personal address review excludes Billing and Shipping, including untyped Shipping. Adding the first personal address fills a blank preference only when there were no active direct addresses. A selected indirect Billing address remains selected. An explicit move or removal still follows the selected personal relationship.
+
+## Local safeguards for 2E.2.19.6.2
+
+Match stored links, pending reviews and DAV responses by validated path within the account collection. Keep the original URL for requests. In a reviewed book a confirmed absence queues one review before the checkpoint moves. **Archive** and **Keep locally** both require a fresh complete book. A missing, repeated or relocated UID, conflicting path, incomplete download or changed validator holds the decision. Reconcile any outstanding write first. An incomplete pull also holds the scheduled outbound scan.
+
+After an approved conditional create, compare the returned URL's GET and the canonical multiget separately with the approved fields. Both must agree on one fresh identity and version. An alias, a provider-assigned UID and equivalent phone formatting are supported. A disagreement, timeout or failed local commit leaves an unresolved intent. Do not repeat the PUT. Scheduled retries for linked updates filter for owner or shared access before the batch limit and check visibility again under lock.
+
+The optional CalDAV reader validates the collection, listing and downloaded events before inferring absence. A denied member or missing ETag cannot stand in for a deletion. A complete empty calendar can confirm absence. Switching calendars preserves previous Events and isolates reused relative filenames. Recurrence refreshes use current mappings only. These checks are separate from Microsoft Graph.

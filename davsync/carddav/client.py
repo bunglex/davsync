@@ -121,6 +121,47 @@ def member_url(collection, href):
 	return url
 
 
+def member_key(collection, href):
+	"""Use the decoded path for comparisons only. Keep the original href for DAV."""
+	validate_href(href)
+	path = clean_path(member_url(collection, href))
+	if path.endswith("/") or "?" in href:
+		raise CardDAVError("Invalid DAV member path")
+	return path
+
+
+def index_listing(key, changed, deleted=()):
+	"""Validate the whole batch before inferring absence, including provider doubles."""
+	listed, gone = {}, set()
+	for href, etag in changed:
+		path = key(href)
+		check_validator(etag)
+		if path in listed:
+			raise CardDAVError("Duplicate DAV resource")
+		listed[path] = (href, etag)
+	for href in deleted:
+		path = key(href)
+		if path in listed or path in gone:
+			raise CardDAVError("Ambiguous DAV deletion")
+		gone.add(path)
+	return listed, gone
+
+
+def checked_downloads(key, expected, downloads):
+	"""Match each request exactly once with its listed version, in any response order."""
+	missing = dict(expected)
+	result = []
+	for href, etag, text in downloads:
+		item = missing.pop(key(href), None)
+		check_validator(etag)
+		if not item or (item[1] is not None and item[1] != etag) or not text or not text.strip():
+			raise CardDAVError("Inconsistent DAV download")
+		result.append((item[0], etag, text))
+	if missing:
+		raise CardDAVError("Incomplete DAV download")
+	return result
+
+
 def qname(prefixed):
 	prefix, name = prefixed.split(":")
 	return f"{{{NS[prefix]}}}{name}"
@@ -277,23 +318,18 @@ class CardDAVClient:
 		return changed, deleted, new_token, False
 
 	def member_key(self, href):
-		"""Compare decoded paths only after validating origin and collection scope."""
-		validate_href(href)
-		path = clean_path(self.member(href))
-		if path.endswith("/"):
-			raise CardDAVError("Invalid DAV member path")
-		return path
+		return member_key(self.collection_url(), href)
 
-	def inventory(self, entries, *, incremental=False):
+	def inventory(self, entries, *, incremental=False, members_only=False):
 		changed, deleted, seen = [], [], set()
 		token = ""
 		book = self.collection_url()
-		if not incremental and not entries:
+		if not incremental and not members_only and not entries:
 			raise CardDAVError("Missing address book response")
 		for entry in entries:
 			href = entry["href"]
 			url = urljoin(book, href)
-			if not incremental and same_origin(url, book) and clean_path(url) and (
+			if not incremental and not members_only and same_origin(url, book) and clean_path(url) and (
 					clean_path(url).rstrip("/") == clean_path(book).rstrip("/")):
 				validate_href(href)
 				kind = entry["props"].get(qname("d:resourcetype"))
@@ -341,7 +377,7 @@ class CardDAVClient:
 			for entry in parse_multistatus(response)[0]:
 				text = entry["props"].get(qname(self.DATA))
 				href = expected.pop(self.member_key(entry["href"]), None)
-				if not href or text is None or not (text.text or "").strip():
+				if not href or text is None or len(text) or not (text.text or "").strip():
 					raise CardDAVError("Incomplete DAV download")
 				if self.DATA == CardDAVClient.DATA:
 					from davsync.carddav import vcard
@@ -349,7 +385,7 @@ class CardDAVClient:
 					lines = vcard.card_lines(vcard.unfold(text.text))
 					boundaries = [line.upper() for line in lines if line.upper().startswith(("BEGIN:", "END:"))]
 					if (boundaries != ["BEGIN:VCARD", "END:VCARD"] or lines[0].upper() != boundaries[0]
-							or lines[-1].upper() != boundaries[-1] or len(text)):
+							or lines[-1].upper() != boundaries[-1]):
 						raise CardDAVError("Malformed contact download")
 				etag = prop_text(entry, "d:getetag")
 				check_validator(etag)
