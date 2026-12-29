@@ -67,13 +67,15 @@ When a linked record is renamed, enqueue a push for its contacts with
 
 By default events go into Frappe's `Event`. To import them into another doctype, subclass
 `davsync.caldav.target.CalendarTarget`. The doctype needs the fields `caldav_account`,
-`caldav_uid` (unique), `caldav_href`, `caldav_etag` and `status`.
+`caldav_uid` (unique within the account), `caldav_href`, `caldav_etag` and `status`.
 
 | Method | Purpose |
 | --- | --- |
 | `upsert(context, href, etag, event, people, name)` | Create or update one record and return `created`, `linked`, `updated` or `skipped`. `event` is a `davsync.caldav.ical.Event`, `people` the attendees that are neither you nor ignored (`None` when there are none, which reaches new records only with *Import all appointments*), `name` the existing record or `None`. |
 | `cancel(name)` | The event is gone or no longer in the object; mark the record cancelled and return 1 if it changed. |
-| `existing`, `find`, `recurring_hrefs`, `series` | Lookups by the `caldav_*` fields; override when your doctype filters further. |
+| `existing`, `find`, `recurring_hrefs`, `series` | Restrict lookups to the collection returned by `current(account)`. The sync context binds that inventory for the run. |
+| `stored_at`, `stored_series`, `check_ownership` | Include retained rows when checking for collisions. Use `ical.uid_key` for series longer than 200 characters. Authorise a move only when the previous path belongs to the current collection and is confirmed absent. |
+| `finish_move` | Keep the remaining cancelled or ignored occurrences with a verified move. Custom storage must preserve the same collection boundary. |
 | `is_protected(name)` | Records the ignore rules never hide, e.g. ones another integration owns. |
 | `set_ignored(account, uid, ignored)`, `check_series_permission(account, uid)` | Called by **Ignored Calendar Event**. |
 

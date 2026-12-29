@@ -143,6 +143,10 @@ def snapshot(doc):
 	)
 
 
+def review_details(changes):
+	return json.dumps(changes, ensure_ascii=False, indent=2, default=str).replace("<", "\\u003c")
+
+
 def queue(account, href, uid, reason, changes, doc=None, card=None, etag=None):
 	# Account operation lock serialises pulls, pushes and decisions for this address book.
 	if doc and reason in ("Conflict", "Update") and (doc.archived or doc.exclude_from_address_book):
@@ -160,7 +164,7 @@ def queue(account, href, uid, reason, changes, doc=None, card=None, etag=None):
 		contact_name=doc.name if doc else "",
 		snapshot=snapshot(doc),
 		remote_hash=digest(card.raw) if card else "",
-		changes=json.dumps(changes, ensure_ascii=False, indent=2, default=str).replace("<", "\\u003c"),
+		changes=review_details(changes),
 	)
 	if existing and all((row.get(k) or "") == v for k, v in data.items()):
 		return

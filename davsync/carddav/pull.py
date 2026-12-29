@@ -91,7 +91,7 @@ def local_inventory(account, key, managed):
 	if managed:
 		for row in frappe.get_all(
 			policy.REVIEW, filters=dict(account=account, status="Pending"),
-			fields=["name", "resource", "remote_uid", "reason", "contact_name"],
+			fields=["name", "resource", "remote_uid", "reason", "contact_name", "modified", "snapshot"],
 		):
 			path = key(row.resource)
 			contact = known.get(path)
@@ -112,11 +112,50 @@ def check_identities(cards, known, reviews, absent):
 	seen = set()
 	for path, card in cards:
 		previous = locations.get(card.uid)
+		if card.kind == "group" and (previous or path in known or path in reviews):
+			raise CardDAVError("Group conflicts with a stored contact identity")
 		if (card.uid in seen or (path in known and known[path].carddav_uid != card.uid)
 				or (path in reviews and reviews[path].remote_uid != card.uid)
 				or (previous and previous != path and previous not in absent)):
 			raise CardDAVError("Ambiguous remote contact identity")
 		seen.add(card.uid)
+
+
+def reviewed_moves(client, account, known, reviews, listed, absent, cards):
+	"""Confirm later relocations once per batch, without replacing the delta checkpoint."""
+	from davsync.carddav import push, write_intent
+
+	deletions = {row.remote_uid: path for path, row in reviews.items() if row.reason == "Remote deletion"}
+	moves = {
+		deletions[card.uid] for path, card in cards.items()
+		if card.uid in deletions and path != deletions[card.uid]
+	}
+	if not moves:
+		return set()
+	if write_intent.has_unresolved(account):
+		raise CardDAVError("Unresolved contact write")
+	book = push.verified_inventory(client)
+	if ((moves | absent) & book.keys()
+			or any(path not in book or book[path][1] != tag for path, (_, tag) in listed.items())
+			or any(book[path][3].raw != card.raw for path, card in cards.items())):
+		raise CardDAVError("Inconsistent relocation evidence")
+	check_identities(((path, item[3]) for path, item in book.items()), known, reviews, moves | absent)
+	for path in sorted(moves):
+		previous = reviews[path]
+		if path not in known:
+			raise CardDAVError("Missing reviewed contact")
+		row = frappe.get_doc(policy.REVIEW, previous.name, for_update=True)
+		doc = frappe.get_doc("Contact", known[path].name, for_update=True)
+		if (row.account != account or row.status != "Pending" or row.reason != "Remote deletion"
+				or row.modified != previous.modified or row.snapshot != previous.snapshot
+				or row.remote_uid != previous.remote_uid or row.contact_name != doc.name
+				or row.resource != previous.resource or row.etag or row.remote_hash
+				or doc.carddav_href != known[path].carddav_href or doc.carddav_etag != known[path].carddav_etag
+				or doc.carddav_account != account or doc.carddav_uid != row.remote_uid
+				or row.decision or row.reviewer or policy.snapshot(doc) != row.snapshot
+				or row.changes != policy.review_details({"frappe": policy.local_values(doc)})):
+			raise CardDAVError("Deletion review changed during reconciliation")
+	return moves
 
 
 def pull(account: str, initial: bool = False) -> dict:
@@ -128,10 +167,11 @@ def pull(account: str, initial: bool = False) -> dict:
 	managed = policy.enabled(account)
 	known, reviews = local_inventory(account, key, managed)
 	counts = dict.fromkeys(COUNTS, 0)
+	confirmed = set()
 
 	def present(old, incoming):
 		path = key(old)
-		return path != key(incoming) and (path in listed or not (full or path in gone))
+		return path != key(incoming) and (path in listed or not (full or path in gone or path in confirmed))
 
 	if full:
 		gone.update(path for path, row in reviews.items()
@@ -151,8 +191,9 @@ def pull(account: str, initial: bool = False) -> dict:
 				from davsync.carddav import push
 
 				absent = (known.keys() | reviews.keys()) - listed.keys() if full else gone
-				identities = ((key(h), push.verified_card(text, allow_group=True)) for h, _, text in cards)
-				check_identities(identities, known, reviews, absent)
+				identities = {key(h): push.verified_card(text, allow_group=True) for h, _, text in cards}
+				confirmed = reviewed_moves(client, account, known, reviews, listed, absent, identities)
+				check_identities(identities.items(), known, reviews, absent | confirmed)
 		except CardDAVError:
 			counts["failed"] += 1
 			notes.append(frappe._("Incomplete address book response. Retrying this batch."))

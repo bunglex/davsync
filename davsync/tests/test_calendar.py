@@ -394,6 +394,203 @@ class TestCalendarSync(IntegrationTestCase):
 		self.assertEqual(self.events(href)[0].status, "Cancelled")
 		self.assertNotIn(href, sync.known_objects(self.account))
 
+	def switch(self):
+		account = frappe.get_doc("CardDAV Account", self.account)
+		account.calendar_url = CALENDAR.replace("work", "other")
+		account.save()
+		return account.reload()
+
+	def test_switched_collection_cannot_claim_retained_uid(self):
+		from davsync.carddav.client import CardDAVError
+
+		people = [("owner@example.test", "Visitor")]
+		uid = tag()
+		for path in ("same.ics", "different.ics"):
+			with self.subTest(path=path):
+				frappe.db.savepoint("calendar_switch")
+				FakeClient.objects = {"same.ics": ('"old"', calendar(vevent(uid, attendees=people)))}
+				self.assertEqual(self.pull()["created"], 1)
+				before = self.events("same.ics")
+				account = self.switch()
+				known = sync.known_objects(self.account)
+				FakeClient.objects = {path: ('"new"', calendar(vevent(uid, attendees=people)).replace("Abstimmung", "New"))}
+				self.assertRaises(CardDAVError, self.pull)
+				self.assertEqual(self.events("same.ics"), before)
+				self.assertEqual(sync.known_objects(self.account), known)
+				self.assertTrue(account.reload().calendar_url_changed)
+				self.assertFalse(account.calendar_sync_token)
+				frappe.db.rollback(save_point="calendar_switch")
+
+	def test_later_delta_cannot_claim_retained_recurring_uid(self):
+		from davsync.carddav.client import CardDAVError
+
+		event = vevent(tag(), attendees=[("owner@example.test", "Visitor")], extra=["RRULE:FREQ=WEEKLY;COUNT=2"])
+		old = self.add(event)
+		self.assertEqual(self.pull()["created"], 2)
+		before = self.events(old)
+		self.switch()
+		FakeClient.objects.clear()
+		self.assertFalse(self.pull()["cancelled"])
+		FakeClient.full = False
+		FakeClient.objects["later.ics"] = ('"changed"', calendar(event))
+		frappe.db.set_value("CardDAV Account", self.account, "calendar_sync_token", "prior")
+		self.assertRaises(CardDAVError, self.pull)
+		self.assertEqual(self.events(old), before)
+		self.assertFalse(sync.known_objects(self.account))
+		self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "calendar_sync_token"), "prior")
+
+	def test_removing_old_ignore_does_not_restore_a_mapping(self):
+		uid = tag()
+		href = "shared.ics"
+		FakeClient.objects[href] = ('"old"', calendar(vevent(uid, attendees=[("x@example.test", "X")],
+			extra=["RRULE:FREQ=WEEKLY;COUNT=2"])))
+		self.assertEqual(self.pull()["created"], 2)
+		ignored = frappe.get_doc(doctype="Ignored Calendar Event", account=self.account, uid=uid, title="Old").insert()
+		before = self.events(href)
+		self.switch()
+		FakeClient.objects.clear()
+		self.pull()
+		ignored.delete()
+		self.assertFalse(sync.known_objects(self.account))
+		with patch.object(FakeClient, "multiget") as fetch:
+			sync.refresh_recurring(self.account)
+			fetch.assert_not_called()
+		self.assertEqual(self.events(href), before)
+
+	def long_series(self, length):
+		from davsync.carddav.client import CardDAVError
+
+		uid = "U" * length
+		event = vevent(uid, attendees=[("x@example.test", "X")], extra=["RRULE:FREQ=WEEKLY;COUNT=2"])
+		first = self.add(event)
+		self.assertEqual(self.pull()["created"], 2)
+		before = self.events(first)
+		original = sync.known_objects(self.account)
+		second = self.add(event)
+		frappe.db.set_value("CardDAV Account", self.account, "calendar_sync_token", "prior")
+		self.assertRaises(CardDAVError, self.pull)
+		self.assertEqual(self.events(first), before)
+		self.assertEqual(sync.known_objects(self.account), original)
+		self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "calendar_sync_token"), "prior")
+		duplicate = FakeClient.objects.pop(second)
+		self.assertFalse(self.pull()["cancelled"])
+		self.assertEqual(self.events(first), before)
+		FakeClient.objects = {second: duplicate}
+		self.assertEqual(self.pull()["updated"], 2)
+		self.assertEqual({e.name for e in self.events(second)}, {e.name for e in before})
+		self.assertFalse(self.events(first))
+		self.assertEqual(set(sync.known_objects(self.account)), {second})
+		self.assertFalse(sync.refresh_recurring(self.account)["failed"])
+
+	def test_series_uid_200(self):
+		self.long_series(200)
+
+	def test_series_uid_201(self):
+		self.long_series(201)
+
+	def test_shortened_series_moves_as_one_and_can_be_refetched(self):
+		uid = "U" * 201
+
+		def recurring(count):
+			return vevent(uid, attendees=[("guest@example.test", "Guest")],
+				extra=[f"RRULE:FREQ=WEEKLY;COUNT={count}"])
+
+		first = self.add(recurring(3))
+		self.assertEqual(self.pull()["created"], 3)
+		names = {row.name for row in self.events(first)}
+		FakeClient.objects.clear()
+		second = self.add(recurring(2))
+		self.assertEqual(self.pull()["cancelled"], 1)
+		self.assertFalse(sync.refresh_recurring(self.account)["failed"])
+		self.assertEqual(set(sync.known_objects(self.account)), {second})
+		FakeClient.objects[second] = ('"longer"', calendar(recurring(3)))
+		self.assertFalse(self.pull()["failed"])
+		self.assertEqual({row.name for row in self.events(second) if row.status == "Open"}, names)
+
+	def test_partial_switch_and_failed_switch_keep_original_inventory(self):
+		from davsync.carddav.client import CardDAVError
+
+		people = [("participant@example.test", "Guest")]
+		old = self.add(vevent(tag(), attendees=people))
+		self.pull()
+		before = self.events(old)
+		mappings = sync.known_objects(self.account)
+		account = self.switch()
+		FakeClient.objects = {f"{i}.ics": ('"new"', calendar(vevent(tag(), attendees=people))) for i in range(2)}
+		FakeClient.full = False
+		self.assertRaises(CardDAVError, self.pull)
+		FakeClient.full = True
+		download = FakeClient(self.account).multiget
+		with patch.object(FakeClient, "multiget", side_effect=lambda hrefs: download(hrefs[:1])):
+			self.assertRaises(CardDAVError, self.pull)
+		with patch.object(sync, "apply_object", side_effect=[{}, RuntimeError("Unwritable Event")]):
+			self.assertEqual(self.pull()["failed"], 1)
+		self.assertEqual(self.events(old), before)
+		self.assertEqual(sync.known_objects(self.account), mappings)
+		self.assertTrue(account.reload().calendar_url_changed)
+		self.assertFalse(account.calendar_sync_token)
+		self.assertEqual(self.pull()["created"], 2)
+		self.assertEqual(self.events(old), before)
+		self.assertFalse(account.reload().calendar_url_changed)
+
+	def test_switch_scopes_lookups_and_ignore_changes_even_when_filename_recurs(self):
+		from davsync.carddav.client import CardDAVError
+
+		old, uid = "same.ics", tag()
+		people = [("participant@example.test", "Guest")]
+		FakeClient.objects = {old: ('"old"', calendar(vevent(uid, attendees=people)))}
+		self.pull()
+		before = self.events(old)
+		target = sync.get_target()
+		self.assertEqual(target.find(self.account, uid), before[0].name)
+		account = self.switch()
+		self.assertFalse(target.find(self.account, uid))
+		self.assertFalse(target.existing(self.account, old))
+		with patch.object(FakeClient, "multiget") as fetch:
+			self.assertRaises(CardDAVError, sync.refetch, self.account, [old])
+			fetch.assert_not_called()
+		FakeClient.objects = {old: ('"current"', calendar(vevent(tag(), attendees=people)))}
+		self.assertEqual(self.pull()["created"], 1)
+		active = account.calendar_url + old
+		mapped = sync.known_objects(self.account)
+		self.assertEqual(set(mapped), {active})
+		self.assertFalse(target.series(self.account, uid))
+		ignored = frappe.get_doc(doctype="Ignored Calendar Event", account=self.account, uid=uid, title="Old").insert()
+		ignored.delete()
+		sync.request_refetch(self.account, [old])
+		self.assertEqual(sync.known_objects(self.account), mapped)
+		self.assertEqual(self.events(old), before)
+		self.assertEqual(self.events(active)[0].status, "Open")
+		FakeClient.objects.clear()
+		self.assertEqual(self.pull()["cancelled"], 1)
+		self.assertEqual(self.events(old), before)
+
+	def test_reused_path_with_changed_uid_cannot_cancel_a_current_event(self):
+		from davsync.carddav.client import CardDAVError
+
+		first = self.add(vevent(tag(), attendees=[("g@example.test", "Guest")]))
+		self.pull()
+		before = self.events(first)
+		mapped = sync.known_objects(self.account)
+		FakeClient.objects[first] = ('"new"', calendar(vevent(tag(), extra=["STATUS:CANCELLED"])))
+		for action in (self.pull, lambda: sync.refetch(self.account, [first])):
+			self.assertRaises(CardDAVError, action)
+			self.assertEqual(self.events(first), before)
+			self.assertEqual(sync.known_objects(self.account), mapped)
+
+	def test_long_ignored_uid_and_recurrence_refresh_use_stored_key(self):
+		uid = "a" * 201
+		first = self.add(vevent(uid, attendees=[("g@example.test", "Guest")],
+			extra=["RRULE:FREQ=WEEKLY;COUNT=2"]))
+		self.assertEqual(self.pull()["created"], 2)
+		ignored = frappe.get_doc(doctype="Ignored Calendar Event", account=self.account, uid=uid, title="Test").insert()
+		self.assertEqual({row.status for row in self.events(first)}, {"Cancelled"})
+		self.assertEqual(sync.refetch(self.account, [first])["skipped"], 2)
+		ignored.delete()
+		self.assertIsNone(sync.known_objects(self.account)[first].etag)
+		self.assertEqual(self.pull()["updated"], 2)
+		self.assertEqual({row.status for row in self.events(first)}, {"Open"})
+
 
 class TestEventUidIndex(IntegrationTestCase):
 	def make_event(self, account, uid):

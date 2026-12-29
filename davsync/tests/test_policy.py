@@ -782,3 +782,212 @@ class TestDeletionEvidence(PolicyCase):
 		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "prior")
 		self.assertFalse(policy.pending(self.account))
 		self.assertFalse(doc.reload().archived)
+
+	def relocated(self):
+		doc = self.start("TITLE:Old")
+		_, text = FakeServer.cards.pop(self.href)
+		FakeServer.deleted = [self.href]
+		with patch.object(FakeServer, "sync", return_value=([], [self.href], "T1", False)):
+			self.assertFalse(self.pull()["failed"])
+		row = self.row()
+		self.assertEqual(row.reason, "Remote deletion")
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
+		FakeServer.deleted = []
+		FakeServer.cards["new.vcf"] = ('"new"', text.replace("TITLE:Old", "TITLE:New"))
+		return doc, row
+
+	def test_later_move_resumes_scheduled_sync_without_a_second_deletion(self):
+		doc, row = self.relocated()
+		for action in ("Archive", "Keep locally"):
+			self.assertRaises(frappe.ValidationError, self.decide, action)
+		with (
+			patch.object(pull, "sync_due", return_value=True),
+			patch.object(pull, "is_job_enqueued", return_value=False),
+			patch.object(frappe.db, "commit"),
+			patch.object(push, "push_pending") as scan,
+			patch.object(FakeServer, "list_all", wraps=FakeServer(self.account).list_all) as inventory,
+		):
+			pull.pull_all()
+			scan.assert_called_once_with(self.account)
+			inventory.assert_called_once_with()
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "token-next")
+		self.assertEqual((row.reload().resource, row.reason, row.status), ("new.vcf", "Update", "Pending"))
+		self.assertEqual(doc.reload().carddav_href, "new.vcf")
+		self.assertEqual(doc.designation, "Old")
+		self.assertFalse(self.pull()["failed"])
+		self.assertEqual(frappe.db.count(policy.REVIEW, {"account": self.account}), 1)
+		self.assertFalse(FakeServer.calls)
+		self.assertEqual(self.decide("Accept"), "Resolved")
+		self.assertEqual(doc.reload().designation, "New")
+
+	def test_later_move_requires_consistent_complete_evidence(self):
+		doc, row = self.relocated()
+		incoming = ("new.vcf", '"new"')
+		for listing in (([incoming], [], "other", False), ([], [], "", True),
+				([incoming, (self.href, '"old"')], [], "", True), ([("new.vcf", '"other"')], [], "", True),
+				([incoming, ("duplicate.vcf", '"new"')], [], "", True)):
+			with self.subTest(listing=listing), patch.object(
+				FakeServer, "sync", return_value=([incoming], [], "T2", False)
+			), patch.object(FakeServer, "list_all", return_value=listing):
+				FakeServer.cards["duplicate.vcf"] = FakeServer.cards["new.vcf"]
+				self.assertTrue(self.pull()["failed"])
+				self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
+				self.assertEqual(row.reload().reason, "Remote deletion")
+				self.assertEqual(doc.reload().carddav_href, self.href)
+		self.assertFalse(FakeServer.calls)
+
+	def test_later_move_holds_stale_local_snapshot(self):
+		doc, row = self.relocated()
+		frappe.db.set_value("Contact", doc.name, "designation", "Local")
+		self.assertTrue(self.pull()["failed"])
+		self.assertEqual(row.reload().reason, "Remote deletion")
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
+
+	def test_later_move_checks_deletion_details_even_without_a_modified_change(self):
+		doc, row = self.relocated()
+		modified = row.modified
+		frappe.db.set_value(policy.REVIEW, row.name, "changes", "{}", update_modified=False)
+		self.assertTrue(self.pull()["failed"])
+		self.assertEqual(row.reload().modified, modified)
+		self.assertEqual((row.reason, row.changes), ("Remote deletion", "{}"))
+		self.assertEqual(doc.reload().carddav_href, self.href)
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
+
+	def test_later_moves_share_one_read_only_inventory_and_keep_the_delta_token(self):
+		first = self.card("First", "Example")
+		second = self.card("Second", "Example")
+		self.assertEqual(self.pull()["created"], 2)
+		contacts = [self.contact_at(path) for path in (first, second)]
+		cards = FakeServer.cards
+		FakeServer.cards = {}
+		FakeServer.deleted = [first, second]
+		self.assertFalse(self.pull()["failed"])
+		FakeServer.deleted = []
+		FakeServer.cards = {"a.vcf": cards[first], "b.vcf": cards[second]}
+		changed = [(path, tag) for path, (tag, _) in FakeServer.cards.items()]
+		with patch.object(FakeServer, "list_all", return_value=(changed, [], "inventory", True)) as inventory:
+			self.assertFalse(self.pull()["failed"])
+			inventory.assert_called_once_with()
+		self.assertEqual([doc.reload().carddav_href for doc in contacts], ["a.vcf", "b.vcf"])
+		self.assertEqual(frappe.db.count(policy.REVIEW, dict(account=self.account, reason="Update")), 2)
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "token-next")
+		self.assertFalse(FakeServer.calls)
+
+	def group_decision(self, action):
+		doc = self.start()
+		FakeServer.cards.clear()
+		FakeServer.deleted = [self.href]
+		self.pull()
+		self.card("Alice", "Example", "KIND:group")
+		self.assertEqual(self.decide(action), "Resolved")
+		self.assertEqual(bool(doc.reload().archived), action == "Archive")
+		self.assertEqual(bool(doc.exclude_from_address_book), action == "Keep locally")
+		self.assertFalse(FakeServer.calls)
+
+	def test_unrelated_group_allows_archive(self):
+		self.group_decision("Archive")
+
+	def test_unrelated_group_allows_keep_locally(self):
+		self.group_decision("Keep locally")
+
+	def test_group_cannot_replace_a_contact_or_reuse_its_uid(self):
+		doc = self.start()
+		FakeServer.cards.pop(self.href)
+		FakeServer.deleted = [self.href]
+		self.card("Alice", "Example", "KIND:group", uid=doc.carddav_uid)
+		frappe.db.set_value(policy.ACCOUNT, self.account, "sync_token", "T1")
+		self.assertTrue(self.pull()["failed"])
+		self.assertEqual(doc.reload().carddav_href, self.href)
+		self.assertFalse(policy.pending(self.account))
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
+
+	def test_later_move_checks_the_locked_review_after_inventory(self):
+		doc, row = self.relocated()
+		inventory = FakeServer(self.account).list_all
+
+		def changed():
+			frappe.db.set_value(policy.REVIEW, row.name, "status", "Withdrawn")
+			return inventory()
+
+		with patch.object(FakeServer, "list_all", side_effect=changed):
+			self.assertTrue(self.pull()["failed"])
+		self.assertEqual(row.reload().status, "Withdrawn")
+		self.assertEqual(doc.reload().carddav_href, self.href)
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
+
+	def test_later_move_does_not_consume_an_unresolved_write(self):
+		doc, row = self.relocated()
+		push.write_intent.reserve_update(
+			self.account, doc.name, doc.carddav_uid, self.href, self.href, doc.carddav_etag, "pending"
+		)
+		self.assertTrue(self.pull()["failed"])
+		self.assertTrue(push.write_intent.pending_update(doc.name))
+		self.assertEqual(row.reload().reason, "Remote deletion")
+		self.assertEqual(doc.reload().carddav_href, self.href)
+		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
+		self.assertFalse(FakeServer.calls)
+
+	def test_group_identity_and_version_are_required_for_deletion_evidence(self):
+		from davsync.tests.test_contacts import vcf
+
+		doc = self.start()
+		FakeServer.cards.clear()
+		FakeServer.deleted = [self.href]
+		self.pull()
+		group = vcf("group", "Example", "List", "KIND:group")
+		for path, version, body in (
+			("group.vcf", '"g"', group.replace("VERSION:3.0", "")),
+			("group.vcf", '"g"', group.replace("VERSION:3.0", "VERSION:4.0\r\nVERSION:3.0")),
+			("group.vcf", '"g"', group.replace("VERSION:3.0", "VERSION:8.0")),
+			("group.vcf", '"g"', group.replace("KIND:group", "KIND:org\r\nKIND:group")),
+			("group.vcf", '"g"', group.replace("KIND:group", "KIND:group\r\nKIND:group")),
+			("group.vcf", '"g"', group.replace("UID:group", "")),
+			("group.vcf", '"g"', group.replace("UID:group", "UID:group\r\nUID:second")),
+			("group.vcf", '"g"', group.replace("UID:group", "UID:" + doc.carddav_uid)),
+			("group.vcf", "", group),
+			("../group.vcf", '"g"', group),
+			(self.href, '"g"', group),
+		):
+			with self.subTest(path=path, version=version):
+				FakeServer.cards = {path: (version, body)}
+				self.assertRaises((CardDAVError, frappe.ValidationError), self.decide, "Archive")
+				self.assertEqual(self.row().status, "Pending")
+				self.assertFalse(doc.reload().archived)
+
+	def test_later_move_checks_body_even_with_an_unchanged_validator(self):
+		doc, row = self.relocated()
+		etag, text = FakeServer.cards["new.vcf"]
+		for body in ([], [("new.vcf", etag, text.replace("TITLE:New", "TITLE:Changed"))]):
+			with self.subTest(body=bool(body)), patch.object(
+				FakeServer, "multiget", side_effect=[[("new.vcf", etag, text)], body]
+			):
+				self.assertTrue(self.pull()["failed"])
+				self.assertEqual(row.reload().reason, "Remote deletion")
+				self.assertEqual(doc.reload().carddav_href, self.href)
+				self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
+		self.assertFalse(FakeServer.calls)
+
+	def test_later_move_blocks_recycled_old_path_and_new_review_collision(self):
+		from davsync.tests.test_contacts import vcf
+
+		doc, row = self.relocated()
+		for path, uid in ((self.href, "different"), ("other.vcf", doc.carddav_uid)):
+			with self.subTest(path=path), patch.dict(FakeServer.cards, {
+				path: ('"other"', vcf(uid, "Another", "Person"))
+			}), patch.object(FakeServer, "sync", return_value=([("new.vcf", '"new"')], [], "T2", False)):
+				self.assertTrue(self.pull()["failed"])
+				self.assertEqual(doc.reload().carddav_href, self.href)
+				self.assertEqual(row.reload().reason, "Remote deletion")
+				self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
+
+	def test_group_with_contact_details_is_never_adopted(self):
+		from davsync.tests.helpers import make_contact
+
+		person = make_contact("Team", "List", emails=["list@example.test"])
+		path = self.card("Team", "List", "KIND:group", "EMAIL:list@example.test")
+		tag, text = FakeServer.cards[path]
+		FakeServer.cards[path] = (tag, text.replace("VERSION:3.0", "VERSION:4.0"))
+		self.assertEqual(self.pull()["skipped"], 1)
+		self.assertFalse(person.reload().carddav_uid)
+		self.assertFalse(policy.pending(self.account))
+		self.assertFalse(frappe.db.exists("Contact", {"carddav_account": self.account}))

@@ -3,7 +3,9 @@ from datetime import timedelta
 import frappe
 from frappe import _
 
+from davsync.caldav.ical import uid_key
 from davsync.caldav.ignores import series_uid
+from davsync.carddav.client import CardDAVError
 from davsync.extensions import load
 from davsync.guard import trusted
 
@@ -17,17 +19,41 @@ class CalendarTarget:
 	doctype = "Event"
 	cancelled_status = "Cancelled"
 
-	def existing(self, account: str, href: str) -> dict[str, str]:
-		"""Records imported from one calendar object, by occurrence key."""
+	_scope = None
+
+	def bind(self, account, hrefs):
+		# A single, locked inventory for this run, including sources of genuine moves.
+		self._scope = account, frozenset(hrefs)
+		return self
+
+	def current(self, account):
+		from davsync.caldav.sync import current_objects
+
+		if self._scope and self._scope[0] == account:
+			return self._scope[1]
+		return current_objects(account).keys()
+
+	def stored_at(self, account, href):
+		"""Include retained records for collision checks only."""
 		rows = frappe.get_all(
 			self.doctype,
 			filters={"caldav_account": account, "caldav_href": href},
-			fields=["name", "caldav_uid"],
+			fields=["name", "caldav_uid", "caldav_href"],
 		)
+		if any(row.caldav_href != href for row in rows):
+			raise CardDAVError("Ambiguous calendar filename")
 		return {row.caldav_uid: row.name for row in rows}
 
+	def existing(self, account: str, href: str) -> dict[str, str]:
+		"""Records imported from one calendar object, by occurrence key."""
+		return self.stored_at(account, href) if href in self.current(account) else {}
+
 	def find(self, account: str, key: str) -> str | None:
-		return frappe.db.get_value(self.doctype, {"caldav_uid": key, "caldav_account": account})
+		row = frappe.db.get_value(self.doctype, {"caldav_uid": key, "caldav_account": account},
+			["name", "caldav_uid", "caldav_href"], as_dict=True)
+		if row and row.caldav_uid == key and row.caldav_href in self.current(account):
+			return row.name
+		return None
 
 	def is_protected(self, name: str) -> bool:
 		"""Records the ignore rules never hide, e.g. ones another integration owns."""
@@ -35,7 +61,7 @@ class CalendarTarget:
 
 	def recurring_hrefs(self, account: str) -> list[str]:
 		"""Objects of active recurring series, fetched again daily to extend the horizon."""
-		return frappe.get_all(
+		hrefs = frappe.get_all(
 			self.doctype,
 			filters={
 				"caldav_account": account,
@@ -46,14 +72,44 @@ class CalendarTarget:
 			pluck="caldav_href",
 			distinct=True,
 		)
+		current = self.current(account)
+		return [href for href in hrefs if href in current]
 
-	def series(self, account: str, uid: str) -> list:
+	def stored_series(self, account: str, uid: str) -> list:
+		"""Use the same key as ical.parse for both raw and stored UIDs."""
+		uid = uid_key(uid)
 		rows = frappe.get_all(
 			self.doctype,
 			filters={"caldav_account": account, "caldav_uid": ("like", f"{uid}%")},
 			fields=["name", "caldav_uid", "caldav_href"],
 		)
 		return [row for row in rows if series_uid(row.caldav_uid) == uid]
+
+	def check_ownership(self, account, href, uid, retained):
+		"""The account-wide unique Event key cannot distinguish two collections."""
+		current = self.current(account)
+		owners = {row.caldav_href for row in self.stored_series(account, uid)}
+		# Only a confirmed absent current member can relinquish its series to a new URL.
+		if len(owners) > 1 or not owners <= current or (owners & retained) - {href}:
+			raise CardDAVError("Ambiguous calendar object UID")
+		keys = self.stored_at(account, href)
+		if keys and (href not in current or any(series_uid(k) != uid for k in keys)):
+			raise CardDAVError("Calendar object changed identity")
+		if owners and href not in owners:
+			previous, = owners
+			if any(series_uid(k) != uid for k in self.stored_at(account, previous)):
+				raise CardDAVError("Ambiguous previous calendar object")
+			return previous
+		return href
+
+	def finish_move(self, account, previous, href):
+		"""Keep cancelled or ignored occurrences with their verified current series."""
+		for name in self.stored_at(account, previous).values():
+			frappe.db.set_value(self.doctype, name, "caldav_href", href, update_modified=False)
+
+	def series(self, account: str, uid: str) -> list:
+		current = self.current(account)
+		return [row for row in self.stored_series(account, uid) if row.caldav_href in current]
 
 	def check_series_permission(self, account: str, uid: str) -> None:
 		for row in self.series(account, uid):

@@ -1,8 +1,11 @@
 import glob
+import re
 from fnmatch import fnmatchcase
 
 import frappe
 from frappe.utils import cstr
+
+from davsync.caldav.ical import uid_key
 
 
 def normalize(email):
@@ -15,11 +18,12 @@ def exact_pattern(email):
 
 
 def series_uid(key):
-	return cstr(key).partition("::")[0]
+	# Only our generated occurrence suffix belongs to the series separator.
+	return re.sub(r"::[0-9]{8}T[0-9]{6}$", "", cstr(key))
 
 
 def ignored_uids(account):
-	return set(frappe.get_all("Ignored Calendar Event", filters={"account": account}, pluck="uid"))
+	return {uid_key(uid) for uid in frappe.get_all("Ignored Calendar Event", filters={"account": account}, pluck="uid")}
 
 
 def attendee_patterns(account):

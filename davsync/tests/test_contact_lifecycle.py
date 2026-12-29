@@ -479,3 +479,55 @@ class TestContactLifecycle(unittest.TestCase):
 		push.push_pending(self.account)
 		self.assertEqual(len(FakeServer.calls), 2)
 		self.assertEqual(doc.reload().designation, "Changed")
+
+	def collision(self, claim_uid, claim_path, group=False, split=False):
+		def put(server, path, text, validator):
+			self.assertIsNone(validator)
+			canonical = BOOK_PATH + "assigned.vcf"
+			uid = push.vcard.parse(text).uid
+			assigned = text.replace(uid, "assigned")
+			other = text.replace("Local", "Different")
+			if not claim_uid:
+				other = other.replace(uid, "other")
+			if group:
+				other = other.replace("END:VCARD", "KIND:group\r\nEND:VCARD")
+			FakeServer.cards[path if claim_path else BOOK_PATH + "extra.vcf"] = ('"other"', other)
+			if split:
+				FakeServer.cards[BOOK_PATH + "separate.vcf"] = ('"separate"', text.replace("Local", "Separate"))
+			return canonical, server.put(canonical, assigned, None)
+
+		with patch.object(FakeServer, "put_card", put):
+			self.assertRaises(CardDAVError, self.export)
+			frappe.db.rollback()
+			self.assertTrue(write_intent.has_unresolved(self.account))
+			self.assertFalse(self.person.reload().carddav_href or self.person.carddav_uid)
+			self.assertRaises(CardDAVError, self.export)
+			self.assertRaises(CardDAVError, push.push_pending, self.account)
+			self.assertEqual(len(FakeServer.calls), 1)
+
+	def test_requested_uid_collision(self):
+		self.collision(True, False)
+
+	def test_requested_path_collision(self):
+		self.collision(False, True)
+
+	def test_requested_path_and_uid_collision(self):
+		self.collision(True, True)
+
+	def test_two_different_cards_claim_requested_path_and_uid(self):
+		self.collision(False, True, split=True)
+
+	def test_group_cannot_claim_requested_path(self):
+		self.collision(False, True, group=True)
+
+	def test_group_cannot_claim_requested_uid(self):
+		self.collision(True, False, group=True)
+
+	def test_unrelated_group_with_matching_name_allows_first_export(self):
+		from davsync.tests.test_contacts import vcf
+
+		FakeServer.cards["team.vcf"] = ('"g"', vcf("group", self.person.first_name, self.person.last_name, "KIND:group"))
+		self.export()
+		self.assertTrue(self.person.carddav_href)
+		self.assertNotEqual(self.person.carddav_uid, "group")
+		self.assertEqual(len(FakeServer.calls), 1)

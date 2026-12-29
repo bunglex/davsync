@@ -235,6 +235,27 @@ class TestCalendarWriter(IntegrationTestCase):
 			frappe.get_all("Event", filters={"caldav_account": self.account, "status": "Open"}), []
 		)
 
+	def test_write_and_delete_cannot_reuse_previous_calendar_ownership(self):
+		event = outgoing(tag(), "guest@example.test")
+		href, etag = writer.write_event(self.account, event)
+		before = self.events()
+		mapped = sync.known_objects(self.account)
+		account = frappe.get_doc("CardDAV Account", self.account)
+		account.calendar_url = CALENDAR.replace("work", "other")
+		account.save()
+		with patch.object(FakeWriteClient, "put_event") as put, patch.object(FakeWriteClient, "delete_event") as delete:
+			self.assertRaises(CardDAVError, writer.write_event, self.account, event)
+			self.assertRaises(CardDAVError, writer.remove_event, self.account, href, etag)
+			self.assertEqual(sync.known_objects(self.account), mapped)
+			FakeClient.objects.clear()
+			self.assertFalse(sync.pull(self.account)["cancelled"])
+			self.assertRaises(CardDAVError, writer.write_event, self.account, event)
+			self.assertRaises(CardDAVError, writer.remove_event, self.account, href, etag)
+			put.assert_not_called()
+			delete.assert_not_called()
+		self.assertFalse(sync.known_objects(self.account))
+		self.assertEqual(self.events(), before)
+
 	def test_scheduling_is_cached(self):
 		frappe.cache.delete_value(f"davsync:scheduling:{self.account}")
 		with patch.object(FakeWriteClient, "supports_scheduling", create=True, return_value=True) as probe:

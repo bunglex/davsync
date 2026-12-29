@@ -404,7 +404,7 @@ def creation_values(text):
 	return values
 
 
-def verified_inventory(client):
+def verified_inventory(client, *, account=None):
 	"""Complete evidence for a deletion decision or a first export."""
 	changed, deleted, _token, full = client.list_all()
 	if not full or deleted:
@@ -414,18 +414,23 @@ def verified_inventory(client):
 	cards = checked_downloads(client.member_key, listed, client.multiget(paths) if paths else [])
 	result, uids = {}, set()
 	for href, etag, text in cards:
-		card = verified_card(text)
+		card = verified_card(text, allow_group=True)
 		if card.uid in uids:
 			raise CardDAVError("Duplicate UID in address book")
 		result[client.member_key(href)] = (href, etag, text, card)
 		uids.add(card.uid)
+	if account and any(item.kind == "group" for _, _, _, item in result.values()):
+		known, reviews = pull.local_inventory(account, client.member_key, True)
+		groups = ((path, item) for path, (_, _, _, item) in result.items() if item.kind == "group")
+		pull.check_identities(groups, known, reviews, set())
 	return result
 
 
 def create_card(client, account, doc, href, card, text, *, inventory):
 	"""Create once, then reconcile a new provider identity against the approved book."""
 	uids = {uid for uid, _, _ in inventory.values()}
-	if client.member_key(href) in inventory or card.uid in uids:
+	requested = client.member_key(href)
+	if requested in inventory or card.uid in uids:
 		raise CardDAVError("Proposed identity already exists. Review before exporting.")
 	verified_card(text, card.uid)
 	approved = creation_values(text)
@@ -449,18 +454,24 @@ def create_card(client, account, doc, href, card, text, *, inventory):
 		if (alias.uid in uids or (put_etag and put_etag != version)
 				or creation_values(body) != approved):
 			raise CardDAVError("Created card differs from the approved export. Reconcile before retrying.")
-		book = verified_inventory(client)
+		book = verified_inventory(client, account=account)
 		matches = [key for key, (_, _, _, item) in book.items() if item.uid == alias.uid]
 		location_key = client.member_key(location)
 		if (len(matches) != 1 or matches[0] in inventory
 				or (location_key in book and matches[0] != location_key)):
 			raise CardDAVError("Cannot uniquely locate the created contact. Reconcile before retrying.")
 		remote_href, remote_etag, remote_text, remote = book[matches[0]]
-		if remote_etag != version or creation_values(remote_text) != approved:
+		if remote.kind == "group" or remote_etag != version or creation_values(remote_text) != approved:
 			raise CardDAVError("Listed card differs from the approved export. Reconcile before retrying.")
-		if any(key != matches[0] and key not in inventory and creation_values(raw) == approved
-				for key, (_, _, raw, _) in book.items()):
-			raise CardDAVError("Multiple new contacts match the approved export. Reconcile before retrying.")
+		# A server may rename both identifiers. Neither original identifier
+		# can then belong to another member, even one with unrelated content.
+		for key, (_, _, raw, item) in book.items():
+			if key == matches[0]:
+				continue
+			if key == requested or item.uid == card.uid:
+				raise CardDAVError("Another resource claims the requested identity. Reconcile before retrying.")
+			if key not in inventory and item.kind != "group" and creation_values(raw) == approved:
+				raise CardDAVError("Multiple new contacts match the approved export. Reconcile before retrying.")
 		# The stored spelling may be absolute, relative or percent encoded.
 		locations = {client.member_key(h) for h in (location, remote_href)}
 		linked = frappe.db.get_values("Contact", {"carddav_account": account, "name": ["!=", doc.name],
@@ -750,9 +761,16 @@ def check_location(account, doc, href):
 def verified_card(text, uid=None, *, allow_group=False):
 	card = vcard.parse(text)
 	props = vcard.parse_props(card.raw)
+	kinds = [p for p in props if p.name in ("KIND", "X-ADDRESSBOOKSERVER-KIND")]
+	is_group = any(p.value.strip().lower() == "group" for p in kinds)
+	versions = [p.value.strip() for p in props if p.name == "VERSION"]
 	if (
 		not card.uid or (uid is not None and card.uid != uid)
 		or (card.kind == "group" and not allow_group)
+		or (is_group and (
+			card.kind != "group" or any(p.value.strip().lower() != "group" for p in kinds)
+			or len({p.name for p in kinds}) != len(kinds) or versions not in (["2.1"], ["3.0"], ["4.0"])
+		))
 		or sum(p.name == "UID" for p in props) != 1
 		or props[0].line.upper() != "BEGIN:VCARD" or props[-1].line.upper() != "END:VCARD"
 		or any(p.name in ("BEGIN", "END") for p in props[1:-1])

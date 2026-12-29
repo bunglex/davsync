@@ -186,9 +186,11 @@ def first_export(account, contact, *, approve=None):
 		push.check_outgoing_addresses(doc, card)
 		client = push.CardDAVClient(account)
 		inventory = {}
-		for key, (_href, tag, raw, parsed) in push.verified_inventory(client).items():
+		for key, (_href, tag, raw, parsed) in push.verified_inventory(client, account=account).items():
+			inventory[key] = (parsed.uid, tag, push.proposal_hash(raw))
+			if parsed.kind == "group":
+				continue
 			remote = vcard.plain_card(parsed)
-			inventory[key] = (remote.uid, tag, push.proposal_hash(raw))
 			if ((card.given.casefold(), card.family.casefold()) == (remote.given.casefold(), remote.family.casefold())
 					or {push.email_key(v) for v, _ in remote.emails} & {push.email_key(v) for v, _ in card.emails}
 					or {push.phone_key(v) for v, _ in remote.phones} & {push.phone_key(v) for v, _ in card.phones}):
