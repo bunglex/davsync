@@ -69,14 +69,21 @@ class FakeServer(CardDAVClient):
 		return changed, [], "token-next", True
 
 	@classmethod
-	def http_listing(cls, *, complete):
-		return patch.object(cls, "list_all", lambda client: client.propfind_listing(complete=complete))
+	def http_listing(cls, *, complete=True, calendar=False):
+		def listing(client):
+			return client.propfind_listing(complete=complete, calendar=calendar)
 
-	def propfind_listing(self, *, complete):
+		return patch.object(cls, "list_all", listing)
+
+	def propfind_listing(self, *, complete=True, calendar=False):
 		"""Exercise the real depth-one parser over the current synthetic book."""
 		from davsync.tests.test_carddav_client import book, entry, multistatus
 
-		responses = [book("contacts", "Contacts")] if complete else []
+		if calendar:
+			kind = '<d:collection/><c:calendar xmlns:c="urn:ietf:params:xml:ns:caldav"/>'
+			responses = [entry(BOOK_PATH, f"<d:resourcetype>{kind}</d:resourcetype><d:sync-token>wrong</d:sync-token>")]
+		else:
+			responses = [book("contacts", "Contacts")] if complete else []
 		for path, (etag, _) in self.cards.items():
 			responses.append(entry(path, f"<d:getetag>{etag}</d:getetag>"))
 		with patch.object(self, "request", return_value=multistatus(*responses)):

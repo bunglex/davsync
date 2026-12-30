@@ -336,9 +336,35 @@ class TestContactLifecycle(unittest.TestCase):
 		self.assertEqual(len(FakeServer.calls), 1)
 		self.assertTrue(self.person.carddav_href)
 
+	def test_calendar_blocks_first_export_until_valid_approval(self):
+		from davsync.tests.test_contacts import vcf
+
+		FakeServer.cards["team.vcf"] = ('"v"', vcf("other", "Other", "Person", "KIND:group"))
+		args = self.account, self.person.name
+		with self.subTest(step="preview"), FakeServer.http_listing(calendar=True):
+			self.assertRaises(CardDAVError, single.first_export, *args)
+		self.assertFalse(FakeServer.calls)
+		with FakeServer.http_listing():
+			code = single.first_export(*args).split()[-1]
+		with FakeServer.http_listing(calendar=True):
+			self.assertRaises(CardDAVError, single.first_export, *args, approve=code)
+		self.assertFalse(FakeServer.calls)
+		self.assertFalse(write_intent.has_unresolved(self.account))
+		self.assertFalse(self.person.reload().carddav_href or self.person.carddav_uid or self.person.carddav_account)
+		with FakeServer.http_listing():
+			self.export()
+		self.assertEqual(len(FakeServer.calls), 1)
+		self.assertTrue(self.person.carddav_href)
+
 	def test_missing_collection_after_put_holds_first_export(self):
+		self.check_invalid_after_put(complete=False)
+
+	def test_calendar_after_put_holds_first_export(self):
+		self.check_invalid_after_put(calendar=True)
+
+	def check_invalid_after_put(self, **invalid):
 		def listing(client):
-			return client.propfind_listing(complete=not FakeServer.calls)
+			return client.propfind_listing(**invalid) if FakeServer.calls else client.propfind_listing()
 
 		with patch.object(FakeServer, "list_all", listing):
 			self.assertRaises(CardDAVError, self.export)

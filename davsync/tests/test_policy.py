@@ -874,20 +874,26 @@ class TestDeletionEvidence(PolicyCase):
 		self.assertFalse(FakeServer.calls)
 
 	def test_member_only_full_pull_cannot_infer_a_deletion(self):
+		self.invalid_full_pull(complete=False)
+
+	def test_calendar_full_pull_cannot_infer_a_deletion(self):
+		self.invalid_full_pull(calendar=True)
+
+	def invalid_full_pull(self, **listing):
 		from davsync.carddav.client import CardDAVClient
 
 		doc = self.start()
 		FakeServer.cards.clear()
 		self.card("Unrelated", "Team", "KIND:group")
 		before = frappe.db.get_value(policy.ACCOUNT, self.account, ["sync_token", "last_sync"])
-		with patch.object(FakeServer, "sync", CardDAVClient.sync), FakeServer.http_listing(complete=False):
+		with patch.object(FakeServer, "sync", CardDAVClient.sync), FakeServer.http_listing(**listing):
 			self.assertRaises(CardDAVError, self.pull, True)
 		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, ["sync_token", "last_sync"]), before)
 		self.assertFalse(policy.pending(self.account))
 		self.assertEqual(doc.reload().carddav_href, self.href)
 		self.assertFalse(doc.archived or FakeServer.calls)
 
-	def incomplete_deletion(self, action, *extra):
+	def incomplete_deletion(self, action, *extra, **listing):
 		doc = self.start()
 		FakeServer.cards.clear()
 		FakeServer.deleted = [self.href]
@@ -895,7 +901,7 @@ class TestDeletionEvidence(PolicyCase):
 		row = self.row()
 		self.card("Unrelated", "Example", *extra)
 		token = frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token")
-		with FakeServer.http_listing(complete=False):
+		with FakeServer.http_listing(**listing):
 			self.assertRaises(CardDAVError, self.decide, action)
 		self.assertEqual(self.row().as_dict(), row.as_dict())
 		self.assertEqual(doc.reload().carddav_href, self.href)
@@ -906,17 +912,36 @@ class TestDeletionEvidence(PolicyCase):
 		self.assertFalse(FakeServer.calls)
 
 	def test_member_only_group_cannot_authorise_archive(self):
-		self.incomplete_deletion("Archive", "KIND:group")
+		self.incomplete_deletion("Archive", "KIND:group", complete=False)
 
 	def test_member_only_contact_cannot_authorise_keep_locally(self):
-		self.incomplete_deletion("Keep locally")
+		self.incomplete_deletion("Keep locally", complete=False)
+
+	def test_calendar_cannot_authorise_archive(self):
+		self.incomplete_deletion("Archive", "KIND:group", calendar=True)
+
+	def test_calendar_cannot_authorise_keep_locally(self):
+		self.incomplete_deletion("Keep locally", calendar=True)
 
 	def test_member_only_inventory_holds_delayed_move_until_complete(self):
+		self.check_delayed_move(complete=False)
+
+	def test_calendar_holds_delayed_move_until_complete(self):
+		self.check_delayed_move(calendar=True)
+
+	def check_delayed_move(self, **listing):
 		doc, row = self.relocated()
-		with FakeServer.http_listing(complete=False):
+		before = doc.as_dict()
+		for marker in (push.failed_key(doc.name), push.dirty_key(doc.name)):
+			frappe.cache.set_value(marker, 1, expires_in_sec=3600)
+			self.addCleanup(frappe.cache.delete_value, marker)
+		with FakeServer.http_listing(**listing):
 			self.assertTrue(self.pull()["failed"])
 		self.assertEqual(self.row().as_dict(), row.as_dict())
-		self.assertEqual(doc.reload().carddav_href, self.href)
+		self.assertEqual(doc.reload().as_dict(), before)
+		self.assertEqual(doc.carddav_href, self.href)
+		for marker in (push.failed_key(doc.name), push.dirty_key(doc.name)):
+			self.assertEqual(frappe.cache.get_value(marker), 1)
 		self.assertEqual(frappe.db.get_value(policy.ACCOUNT, self.account, "sync_token"), "T1")
 		with FakeServer.http_listing(complete=True):
 			self.assertFalse(self.pull()["failed"])

@@ -271,6 +271,43 @@ class TestCardDAVClient(IntegrationTestCase):
 		with self.patched([multistatus(member, token="next")]):
 			self.assertEqual(self.client.sync("prior"), ([(BOOK_PATH + "one.vcf", '"v"')], [], "next", False))
 
+	def test_full_book_rejects_contradictory_types_even_with_valid_members(self):
+		calendar = '<other:calendar xmlns:other="urn:ietf:params:xml:ns:caldav"/>'
+		member = entry(BOOK_PATH + "one.vcf", '<d:getetag>"v"</d:getetag>')
+		for types in (
+			calendar,
+			"<d:collection/>" + calendar,
+			calendar + "<card:addressbook/>",
+			"<card:addressbook/><d:collection/>" + calendar,
+			'<d:collection/><calendar xmlns="urn:ietf:params:xml:ns:caldav"/>',
+			"<d:collection/><d:principal/>",
+			"<card:addressbook/><d:principal/>",
+			"<d:collection>" + calendar + "</d:collection>",
+			"<d:collection/><d:collection/>",
+			"<d:collection/>invalid",
+		):
+			root = entry(BOOK_PATH, f"<d:resourcetype>{types}</d:resourcetype><d:sync-token>next</d:sync-token>")
+			for members in ((), (member,)):
+				with self.subTest(types=types, members=len(members)), self.patched([multistatus(root, *members)]):
+					self.assertRaises(CardDAVError, self.client.list_all)
+		with self.patched([FakeResponse("", 409), multistatus(
+				entry(BOOK_PATH, f"<d:resourcetype><d:collection/>{calendar}</d:resourcetype>"))]):
+			self.assertRaises(CardDAVError, self.client.sync, "stale")
+
+	def test_full_book_accepts_unambiguous_types_by_namespace(self):
+		book_type = '<cal:addressbook xmlns:cal="urn:ietf:params:xml:ns:carddav"/>'
+		collection = '<collection xmlns="DAV:"/>'
+		path = BOOK_PATH + "one.vcf"
+		for types in (collection, book_type, book_type + collection):
+			root = entry(BOOK_PATH, f"<d:resourcetype>{types}</d:resourcetype>")
+			with self.subTest(types=types), self.patched([multistatus(root)]):
+				self.assertEqual(self.client.list_all(), ([], [], "", True))
+			token = root.replace("</d:prop>", "<d:sync-token>book</d:sync-token></d:prop>")
+			with self.patched([multistatus(entry(path, "<d:getetag>v</d:getetag>"), token)]) as request:
+				self.assertEqual(self.client.list_all(), ([(path, "v")], [], "book", True))
+				self.assertEqual(request.call_args.args[1:3], ("PROPFIND", BOOK))
+				self.assertEqual(request.call_args.kwargs["headers"]["Depth"], "1")
+
 	def test_partial_inventory(self):
 		path = BOOK_PATH + "a.vcf"
 		valid = entry(path, '<d:getetag>"one"</d:getetag>')

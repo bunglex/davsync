@@ -245,6 +245,21 @@ def is_address_book(entry):
 	return resourcetype is not None and resourcetype.find("card:addressbook", NS) is not None
 
 
+def valid_book_type(kind):
+	"""A full inventory can prove absence only for an unambiguous address book."""
+	if kind is None or not len(kind) or (kind.text or "").strip():
+		return False
+	# Some providers report only DAV:collection. Neither that marker nor
+	# addressbook can override another resource type such as CalDAV:calendar.
+	allowed = {qname("d:collection"), qname("card:addressbook")}
+	for marker in kind:
+		if (marker.tag not in allowed or len(marker) or (marker.text or "").strip()
+				or (marker.tail or "").strip()):
+			return False
+		allowed.remove(marker.tag)
+	return True
+
+
 class CardDAVClient:
 	davmail = False
 	guarded_member = None
@@ -332,8 +347,7 @@ class CardDAVClient:
 					clean_path(url).rstrip("/") == clean_path(book).rstrip("/")):
 				validate_href(href)
 				kind = entry["props"].get(qname("d:resourcetype"))
-				if (None in seen or kind is None or entry["status"]
-						or (kind.find("d:collection", NS) is None and not is_address_book(entry))
+				if (None in seen or entry["status"] or not valid_book_type(kind)
 						or "?" in href or "#" in href or any(part in href.lower() for part in FORBIDDEN_IN_HREF)):
 					raise CardDAVError("Invalid address book response")
 				seen.add(None)
