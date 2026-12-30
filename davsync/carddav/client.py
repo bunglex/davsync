@@ -175,7 +175,19 @@ def escape(text):
 	return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def require_complete_response(response, expected_status):
+	"""A byte range can contain a well-formed but incomplete listing or card."""
+	if response.status_code != expected_status:
+		raise CardDAVError(f"Expected HTTP {expected_status}, received HTTP {response.status_code}")
+	for name, value in response.headers.items():
+		if name.lower() == "content-range" or (
+			name.lower() == "content-type" and value.lstrip().lower().startswith("multipart/byteranges")
+		):
+			raise CardDAVError("Partial DAV response")
+
+
 def parse_multistatus(response):
+	require_complete_response(response, 207)
 	try:
 		root = fromstring(response.content)
 	except ParseError, DefusedXmlException:
@@ -208,6 +220,8 @@ def parse_response(node):
 	seen = set()
 	for propstat in propstats:
 		code = response_status(propstat).split()[1]
+		if code == "206":
+			raise CardDAVError("Partial DAV properties")
 		if len(propstat.findall("d:prop", NS)) != 1:
 			raise CardDAVError("Invalid DAV properties")
 		for prop in propstat.findall("d:prop/*", NS):
@@ -245,13 +259,13 @@ def is_address_book(entry):
 	return resourcetype is not None and resourcetype.find("card:addressbook", NS) is not None
 
 
-def valid_book_type(kind):
-	"""A full inventory can prove absence only for an unambiguous address book."""
+def valid_collection_type(kind, expected):
+	"""Only an unambiguous collection can establish absence on a full inventory."""
 	if kind is None or not len(kind) or (kind.text or "").strip():
 		return False
-	# Some providers report only DAV:collection. Neither that marker nor
-	# addressbook can override another resource type such as CalDAV:calendar.
-	allowed = {qname("d:collection"), qname("card:addressbook")}
+	# Some providers report only DAV:collection. Never let a generic marker
+	# override another resource type, even with a usable sync token.
+	allowed = {qname("d:collection"), qname(expected)}
 	for marker in kind:
 		if (marker.tag not in allowed or len(marker) or (marker.text or "").strip()
 				or (marker.tail or "").strip()):
@@ -347,7 +361,7 @@ class CardDAVClient:
 					clean_path(url).rstrip("/") == clean_path(book).rstrip("/")):
 				validate_href(href)
 				kind = entry["props"].get(qname("d:resourcetype"))
-				if (None in seen or entry["status"] or not valid_book_type(kind)
+				if (None in seen or entry["status"] or not valid_collection_type(kind, "card:addressbook")
 						or "?" in href or "#" in href or any(part in href.lower() for part in FORBIDDEN_IN_HREF)):
 					raise CardDAVError("Invalid address book response")
 				seen.add(None)
@@ -499,6 +513,7 @@ class CardDAVClient:
 			url,
 			headers={"Accept": "text/vcard"},
 		)
+		require_complete_response(response, 200)
 		etag = response.headers.get("ETag")
 		if not etag:
 			raise CardDAVError("Written contact has no ETag")

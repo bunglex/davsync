@@ -74,3 +74,11 @@ For a full CardDAV listing, including fallback from an expired token, require on
 On failure, keep the last checkpoint, pending reviews, retry state and mappings. Obtain a fresh, valid listing before Archive, Keep locally, a delayed move or first export. Review the current Contact and destination again before approving creation. After one approved PUT, an invalid verification listing leaves the Contact unlinked and the write unresolved. Reconcile that attempt read-only, even after a restart. A later valid listing does not authorise replay.
 
 This check applies to the full address book. Incremental REPORT and CalDAV member queries keep their own rules. First export still needs manual approval. Remote Contact deletion stays disabled and the existing postal and pull-only restrictions still apply.
+
+## 2E.2.19.6.7 · Verify complete DAV responses
+
+The CalDAV full pull checks the depth-zero response before issuing a calendar query. A missing resource type still permits a sync token as evidence. When present, the type must consist of DAV collection, CalDAV calendar or both, each once. A CardDAV address book or another conflicting marker stops the pull even with a token. Check the configured calendar and obtain a valid response before retrying. Keep the existing Events, Calendar Objects and checkpoint during review. A complete, empty query on a verified calendar can still confirm absence.
+
+DAV multistatus reads require HTTP 207, including incremental sync and multiget. A direct vCard GET requires HTTP 200. Partial content, a Content-Range header or a multipart byte range invalidates these reads even when the body parses. Keep the checkpoint and review state until a complete response is available. Recheck Archive, Keep locally, delayed moves and first export against that response. If verification failed after an approved PUT, reconcile the original write read-only and retain the unresolved intent.
+
+No schema change or bulk sync is required. Reload all connector processes together before enabling any DAV work. Older code can infer absence from invalid evidence, so suspend affected jobs during a rollback and review pending writes before resuming.

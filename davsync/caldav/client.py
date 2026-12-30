@@ -16,6 +16,7 @@ from davsync.carddav.client import (
 	prop_text,
 	qname,
 	same_origin,
+	valid_collection_type,
 	validate_href,
 	xml_body,
 )
@@ -73,9 +74,11 @@ class CalDAVClient(CardDAVClient):
 		url = self.absolute(root["href"])
 		token = prop_text(root, "d:sync-token")
 		kind = root["props"].get(qname("d:resourcetype"))
+		# Some calendars supply only a sync token. An explicit type takes precedence.
+		verified = bool(token) if kind is None else valid_collection_type(kind, "cal:calendar")
 		if (not same_origin(url, self.calendar_url) or "?" in url or "#" in url
 				or clean_path(url).rstrip("/") != clean_path(self.calendar_url).rstrip("/")
-				or not (token or is_calendar(root) or (kind is not None and kind.find(qname("d:collection")) is not None))):
+				or not verified):
 			raise CardDAVError("Cannot verify calendar collection")
 		start = f' start="{utc_stamp(self.since)}"' if self.since else ""
 		body = xml_body(

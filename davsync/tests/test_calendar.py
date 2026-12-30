@@ -254,6 +254,41 @@ class TestCalendarSync(IntegrationTestCase):
 				self.assertIn(denied, sync.known_objects(self.account))
 				self.assertEqual((account.reload().calendar_sync_token, account.calendar_last_sync), ("cal-token", old))
 
+	def test_address_book_cannot_cancel_series_or_advance_checkpoint(self):
+		from davsync.caldav.client import CalDAVClient
+		from davsync.carddav.client import CardDAVError
+		from davsync.tests.test_caldav_client import multistatus
+		from davsync.tests.test_carddav_client import entry
+
+		href = self.add(vevent(tag(), attendees=[("x@example.test", "X")], extra=["RRULE:FREQ=WEEKLY;COUNT=3"]))
+		self.assertEqual(self.pull()["created"], 3)
+		before, mapping = self.events(href), sync.known_objects(self.account)
+		fields = ["calendar_sync_token", "calendar_last_sync"]
+		checkpoint = frappe.db.get_value("CardDAV Account", self.account, fields)
+		client = CalDAVClient(self.account)
+		book = '<c:addressbook xmlns:c="urn:ietf:params:xml:ns:carddav"/>'
+
+		def root(kind):
+			props = f"<d:resourcetype><d:collection/>{kind}</d:resourcetype><d:sync-token>next</d:sync-token>"
+			return multistatus(entry(CALENDAR_PATH, props))
+
+		with patch.object(sync, "CalDAVClient", return_value=client):
+			with patch.object(client.session, "request", side_effect=[root(book), multistatus()]) as request:
+				self.assertRaises(CardDAVError, sync.pull, self.account, initial=True)
+				self.assertEqual([call.args[0] for call in request.call_args_list], ["PROPFIND"])
+			self.assertEqual(self.events(href), before)
+			self.assertEqual(sync.known_objects(self.account), mapping)
+			self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, fields), checkpoint)
+			etag = FakeClient.objects[href][0]
+			report = multistatus(entry(href, f"<d:getetag>{etag}</d:getetag>"))
+			with patch.object(client.session, "request", side_effect=[root("<cal:calendar/>"), report]), patch.object(
+				client, "multiget", side_effect=FakeClient(self.account).multiget
+			):
+				self.assertFalse(sync.pull(self.account, initial=True)["failed"])
+			self.assertEqual(self.events(href), before)
+			self.assertEqual(sync.known_objects(self.account), mapping)
+			self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, fields[0]), "next")
+
 	def test_bad_download_holds_absences_and_mapping(self):
 		from davsync.carddav.client import CardDAVError
 

@@ -69,13 +69,13 @@ class FakeServer(CardDAVClient):
 		return changed, [], "token-next", True
 
 	@classmethod
-	def http_listing(cls, *, complete=True, calendar=False):
+	def http_listing(cls, *, complete=True, calendar=False, partial=False):
 		def listing(client):
-			return client.propfind_listing(complete=complete, calendar=calendar)
+			return client.propfind_listing(complete=complete, calendar=calendar, partial=partial)
 
 		return patch.object(cls, "list_all", listing)
 
-	def propfind_listing(self, *, complete=True, calendar=False):
+	def propfind_listing(self, *, complete=True, calendar=False, partial=False):
 		"""Exercise the real depth-one parser over the current synthetic book."""
 		from davsync.tests.test_carddav_client import book, entry, multistatus
 
@@ -86,7 +86,11 @@ class FakeServer(CardDAVClient):
 			responses = [book("contacts", "Contacts")] if complete else []
 		for path, (etag, _) in self.cards.items():
 			responses.append(entry(path, f"<d:getetag>{etag}</d:getetag>"))
-		with patch.object(self, "request", return_value=multistatus(*responses)):
+		response = multistatus(*responses)
+		if partial:
+			response.status_code = 206
+			response.headers["Content-Range"] = f"bytes 0-{len(response.content) - 1}/*"
+		with patch.object(self, "request", return_value=response):
 			return super().list_all()
 
 	def reconcile_card(self, href):

@@ -337,16 +337,25 @@ class TestContactLifecycle(unittest.TestCase):
 		self.assertTrue(self.person.carddav_href)
 
 	def test_calendar_blocks_first_export_until_valid_approval(self):
+		self.check_invalid_before_put(calendar=True)
+
+	def test_partial_http_holds_first_export(self):
+		self.check_invalid_before_put(partial=True)
+
+	def test_partial_http_after_put_holds_first_export(self):
+		self.check_invalid_after_put(partial=True)
+
+	def check_invalid_before_put(self, **invalid):
 		from davsync.tests.test_contacts import vcf
 
 		FakeServer.cards["team.vcf"] = ('"v"', vcf("other", "Other", "Person", "KIND:group"))
 		args = self.account, self.person.name
-		with self.subTest(step="preview"), FakeServer.http_listing(calendar=True):
+		with self.subTest(step="preview"), FakeServer.http_listing(**invalid):
 			self.assertRaises(CardDAVError, single.first_export, *args)
 		self.assertFalse(FakeServer.calls)
 		with FakeServer.http_listing():
 			code = single.first_export(*args).split()[-1]
-		with FakeServer.http_listing(calendar=True):
+		with FakeServer.http_listing(**invalid):
 			self.assertRaises(CardDAVError, single.first_export, *args, approve=code)
 		self.assertFalse(FakeServer.calls)
 		self.assertFalse(write_intent.has_unresolved(self.account))

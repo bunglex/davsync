@@ -308,6 +308,41 @@ class TestCardDAVClient(IntegrationTestCase):
 				self.assertEqual(request.call_args.args[1:3], ("PROPFIND", BOOK))
 				self.assertEqual(request.call_args.kwargs["headers"]["Depth"], "1")
 
+	def test_partial_http_cannot_supply_a_multistatus(self):
+		path = BOOK_PATH + "a.vcf"
+		member = entry(path, "<d:getetag>v</d:getetag><card:address-data>"
+			"BEGIN:VCARD&#13;&#10;END:VCARD&#13;&#10;</card:address-data>")
+		for status, headers in (
+			(206, {"Content-Range": "bytes 0-127/512"}), (206, {}), (200, {}), (204, {}),
+			(207, {"content-range": "bytes 0-127/512"}),
+			(207, {"Content-Type": "multipart/byteranges; boundary=part"}),
+		):
+			for operation, args, response in (
+				(self.client.list_all, (), multistatus(book("contacts", "Contacts"))),
+				(self.client.sync, ("prior",), multistatus(gone(path), token="next")),
+				(self.client.multiget, ([path],), multistatus(member)),
+			):
+				response.status_code, response.headers = status, headers
+				with self.subTest(status=status, headers=headers, operation=operation.__name__), self.patched([response]):
+					self.assertRaises(CardDAVError, operation, *args)
+		with self.patched([multistatus(member)]):
+			self.assertEqual(self.client.multiget([path])[0][:2], (path, "v"))
+
+	def test_partial_http_cannot_supply_card_data(self):
+		for status, headers in ((206, {}), (207, {}), (200, {"Content-Range": "bytes 0-127/512"})):
+			response = FakeResponse("BEGIN:VCARD\nEND:VCARD", status, {"ETag": "v", **headers})
+			with self.subTest(status=status), self.patched([response]):
+				self.assertRaises(CardDAVError, self.client.read_card, BOOK_PATH + "a.vcf")
+
+	def test_partial_http_after_expired_token(self):
+		root = book("contacts", "Contacts")
+		partial = "<d:propstat><d:prop><d:sync-token/></d:prop><d:status>HTTP/1.1 206 Partial Content</d:status></d:propstat>"
+		ranged = multistatus(root)
+		ranged.headers["Content-Range"] = "bytes 0-127/512"
+		for response in (ranged, multistatus(root.replace("</d:response>", partial + "</d:response>"))):
+			with self.patched([FakeResponse("", 409), response]):
+				self.assertRaises(CardDAVError, self.client.sync, "expired")
+
 	def test_partial_inventory(self):
 		path = BOOK_PATH + "a.vcf"
 		valid = entry(path, '<d:getetag>"one"</d:getetag>')

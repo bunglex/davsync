@@ -114,6 +114,26 @@ class TestCalDAVClient(IntegrationTestCase):
 			with self.patched(responses), self.assertRaises(CardDAVError):
 				self.client.sync(None)
 
+	def test_contradictory_calendar_type_stops_before_report(self):
+		book = '<c:addressbook xmlns:c="urn:ietf:params:xml:ns:carddav"/>'
+		for markers in (
+			"<d:collection/>" + book, book, "<cal:calendar/>" + book,
+			"<d:collection/><d:principal/>", "<cal:calendar/><cal:calendar/>",
+			"<cal:calendar>" + book + "</cal:calendar>", "",
+		):
+			props = f"<d:resourcetype>{markers}</d:resourcetype><d:sync-token>wrong</d:sync-token>"
+			with self.subTest(markers=markers), self.patched([multistatus(entry(CALENDAR, props)), multistatus()]) as request:
+				self.assertRaises(CardDAVError, self.client.list_all)
+				self.assertEqual(request.call_count, 1)
+				self.assertEqual(request.call_args.args[1], "PROPFIND")
+				self.assertEqual(request.call_args.kwargs["headers"]["Depth"], "0")
+
+	def test_complete_empty_calendar_with_supported_types(self):
+		for markers in ("<d:collection/>", "<cal:calendar/>", "<d:collection/><cal:calendar/>"):
+			props = f"<d:resourcetype>{markers}</d:resourcetype>"
+			with self.subTest(markers=markers), self.patched([multistatus(entry(CALENDAR, props)), multistatus()]):
+				self.assertEqual(self.client.list_all(), ([], [], "", True))
+
 	def test_sync_collection_with_token(self):
 		response = multistatus(
 			entry("/remote.php/dav/calendars/alice/business/1.ics", '<d:getetag>"e2"</d:getetag>'),

@@ -876,6 +876,18 @@ class TestDeletionEvidence(PolicyCase):
 	def test_member_only_full_pull_cannot_infer_a_deletion(self):
 		self.invalid_full_pull(complete=False)
 
+	def test_partial_http_holds_full_pull(self):
+		self.invalid_full_pull(partial=True)
+
+	def test_partial_http_holds_archive(self):
+		self.incomplete_deletion("Archive", "KIND:group", partial=True)
+
+	def test_partial_http_holds_keep_locally(self):
+		self.incomplete_deletion("Keep locally", "KIND:group", partial=True)
+
+	def test_partial_http_holds_delayed_move(self):
+		self.check_delayed_move(partial=True)
+
 	def test_calendar_full_pull_cannot_infer_a_deletion(self):
 		self.invalid_full_pull(calendar=True)
 
