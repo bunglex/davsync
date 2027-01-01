@@ -124,10 +124,11 @@ class TestAddressUsage(PolicyCase):
 		self.assertEqual(policy.active_addresses(other.name), [old])
 		with (
 			patch.object(push, "push_accounts", return_value=[self.account]),
-			patch.object(push, "enqueue_push") as enqueue,
+			patch.object(push, "defer") as enqueue,
 		):
 			push.on_address_update(frappe.get_doc("Address", old))
-			enqueue.assert_called_once_with(other.name)
+			enqueue.assert_called_once()
+			self.assertEqual(enqueue.call_args.args[0], other.name)
 		self.href = other_href
 		self.edit("END:VCARD", HOME.replace("99 Example", "101 Example") + "\r\nEND:VCARD")
 		self.assertRaises(frappe.ValidationError, self.decide, "Correct address")
@@ -150,7 +151,16 @@ class TestAddressUsage(PolicyCase):
 		doc = self.start(HOME)
 		frappe.db.set_value("Address", doc.address, dict(address_type="Shipping", is_shipping_address=1))
 		self.edit("99 Example", "100 Example")
-		self.protected_move(doc)
+		old = doc.address
+		review = self.row()
+		for item in policy.address_options(review.name, str(review.modified))["items"]:
+			self.assertFalse(item.get("target"))
+			self.assertFalse({"Record move", "Correct address"} & set(item["actions"]))
+		for action in ("Record move", "Correct address"):
+			self.assertRaises(frappe.ValidationError, self.decide, action)
+		self.assertEqual(doc.reload().address, old)
+		self.assertFalse(frappe.get_doc("Address", old).disabled)
+		self.assertEqual(review.reload().status, "Pending")
 
 	def test_add_to_shared_then_add_again(self):
 		doc = self.start(HOME)
@@ -211,7 +221,7 @@ class TestAddressUsage(PolicyCase):
 		self.share(old, "User", self.owner)
 		self.edit("TITLE:Original", "TITLE:New", False)
 		self.edit("99 Example", "100 Example")
-		with patch.object(push, "enqueue_push") as enqueue:
+		with patch.object(push, "defer") as enqueue:
 			self.assertRaises(frappe.ValidationError, self.decide, "Correct address")
 			self.assertEqual(doc.reload().designation, "Original")
 			self.assertEqual(self.decide("Record move"), "Resolved")

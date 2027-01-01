@@ -86,6 +86,20 @@ def clean_path(url):
 	return normal if normal == path and "//" not in path else None
 
 
+def validate_href(href):
+	"""Reject ambiguous input before urljoin can normalise it into a different resource."""
+	if not href or re.search(r"%(?![0-9a-f]{2})|%2f|%5c|[\x00-\x20]", href, re.I):
+		raise CardDAVError("Invalid DAV path")
+	try:
+		decoded = unquote(href, errors="strict")
+		parsed = urlparse(href)
+		if (re.search(r"[\x00-\x1f\x7f]", decoded) or parsed.username is not None
+				or clean_path(href) is None or any(part in (".", "..") for part in parsed.path.split("/"))):
+			raise CardDAVError("Invalid DAV path")
+	except ValueError:
+		raise CardDAVError("Invalid DAV path") from None
+
+
 FORBIDDEN_IN_HREF = ("\\", ";", "%25")
 
 
@@ -107,6 +121,47 @@ def member_url(collection, href):
 	return url
 
 
+def member_key(collection, href):
+	"""Use the decoded path for comparisons only. Keep the original href for DAV."""
+	validate_href(href)
+	path = clean_path(member_url(collection, href))
+	if path.endswith("/") or "?" in href:
+		raise CardDAVError("Invalid DAV member path")
+	return path
+
+
+def index_listing(key, changed, deleted=()):
+	"""Validate the whole batch before inferring absence, including provider doubles."""
+	listed, gone = {}, set()
+	for href, etag in changed:
+		path = key(href)
+		check_validator(etag)
+		if path in listed:
+			raise CardDAVError("Duplicate DAV resource")
+		listed[path] = (href, etag)
+	for href in deleted:
+		path = key(href)
+		if path in listed or path in gone:
+			raise CardDAVError("Ambiguous DAV deletion")
+		gone.add(path)
+	return listed, gone
+
+
+def checked_downloads(key, expected, downloads):
+	"""Match each request exactly once with its listed version, in any response order."""
+	missing = dict(expected)
+	result = []
+	for href, etag, text in downloads:
+		item = missing.pop(key(href), None)
+		check_validator(etag)
+		if not item or (item[1] is not None and item[1] != etag) or not text or not text.strip():
+			raise CardDAVError("Inconsistent DAV download")
+		result.append((item[0], etag, text))
+	if missing:
+		raise CardDAVError("Incomplete DAV download")
+	return result
+
+
 def qname(prefixed):
 	prefix, name = prefixed.split(":")
 	return f"{{{NS[prefix]}}}{name}"
@@ -120,24 +175,66 @@ def escape(text):
 	return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def require_complete_response(response, expected_status):
+	"""A byte range can contain a well-formed but incomplete listing or card."""
+	if response.status_code != expected_status:
+		raise CardDAVError(f"Expected HTTP {expected_status}, received HTTP {response.status_code}")
+	for name, value in response.headers.items():
+		if name.lower() == "content-range" or (
+			name.lower() == "content-type" and value.lstrip().lower().startswith("multipart/byteranges")
+		):
+			raise CardDAVError("Partial DAV response")
+
+
 def parse_multistatus(response):
+	require_complete_response(response, 207)
 	try:
 		root = fromstring(response.content)
 	except ParseError, DefusedXmlException:
 		raise CardDAVError("Server returned invalid XML") from None
+	tokens = root.findall("d:sync-token", NS)
+	if (root.tag != qname("d:multistatus") or len(tokens) > 1 or any(len(token) for token in tokens)
+			or any(child.tag not in (qname("d:response"), qname("d:sync-token"),
+				qname("d:responsedescription")) for child in root)):
+		raise CardDAVError("Invalid DAV multistatus")
 	entries = [parse_response(node) for node in root.findall("d:response", NS)]
 	return entries, root.findtext("d:sync-token", "", NS).strip()
 
 
+def response_status(node):
+	status = node.findall("d:status", NS)
+	if (len(status) != 1 or len(status[0])
+			or not re.fullmatch(r"HTTP/\d+(?:\.\d+)? [1-5]\d\d(?: [^\r\n]*)?", status[0].text or "")):
+		raise CardDAVError("Invalid DAV status")
+	return status[0].text
+
+
 def parse_response(node):
 	props = {}
-	for propstat in node.findall("d:propstat", NS):
-		if " 200 " in f" {propstat.findtext('d:status', '', NS)} ":
-			for prop in propstat.findall("d:prop/*", NS):
+	hrefs = node.findall("d:href", NS)
+	propstats = node.findall("d:propstat", NS)
+	status = node.find("d:status", NS)
+	if (len(hrefs) != 1 or not (hrefs[0].text or "").strip() or len(hrefs[0])
+			or bool(propstats) == (status is not None)):
+		raise CardDAVError("Incomplete DAV member")
+	seen = set()
+	for propstat in propstats:
+		code = response_status(propstat).split()[1]
+		if code == "206":
+			raise CardDAVError("Partial DAV properties")
+		if len(propstat.findall("d:prop", NS)) != 1:
+			raise CardDAVError("Invalid DAV properties")
+		for prop in propstat.findall("d:prop/*", NS):
+			if prop.tag in seen:
+				raise CardDAVError("Duplicate DAV property")
+			seen.add(prop.tag)
+			if prop.tag in (qname("d:getetag"), qname("d:sync-token")) and len(prop):
+				raise CardDAVError("Malformed DAV property")
+			if code == "200":
 				props[prop.tag] = prop
 	return {
-		"href": (node.findtext("d:href", "", NS) or "").strip(),
-		"status": node.findtext("d:status", "", NS),
+		"href": hrefs[0].text.strip(),
+		"status": response_status(node) if status is not None else "",
 		"props": props,
 	}
 
@@ -160,6 +257,21 @@ def is_collection(entry):
 def is_address_book(entry):
 	resourcetype = entry["props"].get(qname("d:resourcetype"))
 	return resourcetype is not None and resourcetype.find("card:addressbook", NS) is not None
+
+
+def valid_collection_type(kind, expected):
+	"""Only an unambiguous collection can establish absence on a full inventory."""
+	if kind is None or not len(kind) or (kind.text or "").strip():
+		return False
+	# Some providers report only DAV:collection. Never let a generic marker
+	# override another resource type, even with a usable sync token.
+	allowed = {qname("d:collection"), qname(expected)}
+	for marker in kind:
+		if (marker.tag not in allowed or len(marker) or (marker.text or "").strip()
+				or (marker.tail or "").strip()):
+			return False
+		allowed.remove(marker.tag)
+	return True
 
 
 class CardDAVClient:
@@ -229,25 +341,53 @@ class CardDAVClient:
 		if response.status_code in INVALID_TOKEN_STATUSES:
 			return self.list_all()
 		entries, new_token = parse_multistatus(response)
-		changed, deleted = [], []
-		for entry in entries:
-			if entry["status"].find(" 404") >= 0:
-				deleted.append(entry["href"])
-			elif prop_text(entry, "d:getetag"):
-				changed.append((entry["href"], prop_text(entry, "d:getetag")))
+		if not new_token:
+			raise CardDAVError("Missing incremental sync token")
+		changed, deleted, _ = self.inventory(entries, incremental=True)
 		return changed, deleted, new_token, False
 
+	def member_key(self, href):
+		return member_key(self.collection_url(), href)
+
+	def inventory(self, entries, *, incremental=False, members_only=False):
+		changed, deleted, seen = [], [], set()
+		token = ""
+		book = self.collection_url()
+		full_book = not incremental and not members_only
+		for entry in entries:
+			href = entry["href"]
+			url = urljoin(book, href)
+			if full_book and same_origin(url, book) and clean_path(url) and (
+					clean_path(url).rstrip("/") == clean_path(book).rstrip("/")):
+				validate_href(href)
+				kind = entry["props"].get(qname("d:resourcetype"))
+				if (None in seen or entry["status"] or not valid_collection_type(kind, "card:addressbook")
+						or "?" in href or "#" in href or any(part in href.lower() for part in FORBIDDEN_IN_HREF)):
+					raise CardDAVError("Invalid address book response")
+				seen.add(None)
+				token = prop_text(entry, "d:sync-token")
+				continue
+			key = self.member_key(href)
+			if key in seen or is_collection(entry):
+				raise CardDAVError("Ambiguous DAV member")
+			seen.add(key)
+			if incremental and entry["status"] and entry["status"].split()[1] == "404":
+				deleted.append(href)
+				continue
+			etag = prop_text(entry, "d:getetag")
+			check_validator(etag)
+			changed.append((href, etag))
+		# Valid members alone cannot establish the scope of a depth-one PROPFIND.
+		if full_book and None not in seen:
+			raise CardDAVError("Missing address book response")
+		return changed, deleted, token
+
 	def list_all(self):
+		self.require_book()
 		entries = self.propfind(
 			self.collection_url(), "<d:getetag/><d:resourcetype/><d:sync-token/>", depth=1
 		)
-		changed = [
-			(e["href"], prop_text(e, "d:getetag"))
-			for e in entries
-			if prop_text(e, "d:getetag") and not is_collection(e)
-		]
-		token = next((prop_text(e, "d:sync-token") for e in entries if is_collection(e)), "")
-		return changed, [], token, True
+		return (*self.inventory(entries), True)
 
 	def multiget(self, hrefs: list[str]) -> list[tuple[str, str, str]]:
 		self.require_book()
@@ -261,10 +401,27 @@ class CardDAVClient:
 				+ f"</{self.MULTIGET}>"
 			)
 			response = self.request("REPORT", self.collection_url(), headers=XML_HEADERS, data=body)
+			expected = {self.member_key(h): h for h in chunk}
+			if len(expected) != len(chunk):
+				raise CardDAVError("Duplicate multiget request")
 			for entry in parse_multistatus(response)[0]:
 				text = entry["props"].get(qname(self.DATA))
-				if text is not None and text.text and self.is_member(entry["href"]):
-					results.append((entry["href"], prop_text(entry, "d:getetag"), text.text))
+				href = expected.pop(self.member_key(entry["href"]), None)
+				if not href or text is None or len(text) or not (text.text or "").strip():
+					raise CardDAVError("Incomplete DAV download")
+				if self.DATA == CardDAVClient.DATA:
+					from davsync.carddav import vcard
+
+					lines = vcard.card_lines(vcard.unfold(text.text))
+					boundaries = [line.upper() for line in lines if line.upper().startswith(("BEGIN:", "END:"))]
+					if (boundaries != ["BEGIN:VCARD", "END:VCARD"] or lines[0].upper() != boundaries[0]
+							or lines[-1].upper() != boundaries[-1]):
+						raise CardDAVError("Malformed contact download")
+				etag = prop_text(entry, "d:getetag")
+				check_validator(etag)
+				results.append((href, etag, text.text))
+			if expected:
+				raise CardDAVError("Missing DAV member")
 		return results
 
 	def put(self, href: str, text: str, etag: str | None) -> str:
@@ -314,10 +471,10 @@ class CardDAVClient:
 			raise CardDAVError("Written contact has no UID")
 
 		listed, _, _, _ = self.list_all()
-		target = self.member(href)
+		target = self.member_key(href)
 		exact = [
 			(h, e) for h, e in listed
-			if self.member(h) == target
+			if self.member_key(h) == target
 		]
 
 		if exact:
@@ -356,6 +513,7 @@ class CardDAVClient:
 			url,
 			headers={"Accept": "text/vcard"},
 		)
+		require_complete_response(response, 200)
 		etag = response.headers.get("ETag")
 		if not etag:
 			raise CardDAVError("Written contact has no ETag")
@@ -391,6 +549,7 @@ class CardDAVClient:
 
 		location = response.headers.get("Location")
 		if location:
+			self.member_key(location)
 			location = self.member(urljoin(url, location))
 		else:
 			location = url
@@ -447,6 +606,9 @@ class CardDAVClient:
 		return urljoin(self.collection_url() or self.server_url, href)
 
 	def request(self, method, href, allow=(), retry=True, **kwargs):
+		# CalDAV also uses this transport for explicitly authorised event changes.
+		if method.upper() == "DELETE" and self.DATA == CardDAVClient.DATA:
+			raise CardDAVError("Remote contact deletion is unavailable.")
 		url = self.on_server(self.absolute(href))
 		path = urlparse(url).path
 		for attempt in range(1, MAX_ATTEMPTS + 1):

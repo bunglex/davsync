@@ -26,6 +26,7 @@ class TestProtectedUpdate(TestCase):
         self.client = Mock()
         self.doc = Mock()
         self.doc.name = "test-contact"
+        self.doc.address = None
         self.doc.carddav_uid = "ActualUID"
         self.doc.carddav_href = HREF
         self.doc.carddav_etag = ETAG

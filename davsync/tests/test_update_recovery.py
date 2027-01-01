@@ -358,3 +358,47 @@ class TestUpdateRecovery(PolicyCase):
 			)
 		self.assertFalse(FakeServer.calls)
 		self.assertFalse(push.write_intent.has_unresolved(self.account))
+
+
+class TestCommercialPreference(PolicyCase):
+	def test_indirect_billing_does_not_block_a_phone_update(self):
+		doc = self.start(HOME)
+		billing = frappe.get_doc(doctype="Address", address_type="Billing", address_title=tag(),
+			address_line1="1 Commercial Lane", city="Chester", country="United Kingdom").insert()
+		doc.address = billing.name
+		doc.append("phone_nos", {"phone": "07700 900451", "carddav_type": "cell"})
+		doc.save()
+		self.assertEqual(push.push_contact(self.account, doc.name), "updated")
+		self.assertEqual([row["street"] for row in self.remote(self.href).addresses], ["30 Test Road"])
+		self.assertIn(("07700 900451", "cell"), self.remote(self.href).phones)
+
+	def test_direct_work_billing_never_becomes_an_adr(self):
+		doc = self.start(HOME)
+		billing = frappe.get_doc(doctype="Address", address_type="Billing", carddav_type="WORK",
+			address_title=tag(), address_line1="2 Commercial Lane", city="Chester", country="United Kingdom",
+			links=[dict(link_doctype="Contact", link_name=doc.name)]).insert()
+		doc.designation = "Surveyor"
+		doc.save()
+		self.assertEqual(push.push_contact(self.account, doc.name), "updated")
+		self.assertEqual([row["street"] for row in self.remote(self.href).addresses], ["30 Test Road"])
+		self.assertEqual(billing.reload().carddav_type, "WORK")
+
+	def test_accepted_work_converted_to_billing_is_held(self):
+		doc = self.start(WORK)
+		accepted = doc.carddav_raw
+		row = policy.address_versions(doc.name)[0]
+		frappe.db.set_value("Address", row.name, {"address_type": "Billing", "carddav_type": "WORK"})
+		doc.designation = "Surveyor"
+		doc.save()
+		self.assertRaisesRegex(CardDAVError, "commercial", push.push_contact, self.account, doc.name)
+		self.assertFalse(FakeServer.calls)
+		self.assertEqual(doc.reload().carddav_raw, accepted)
+
+	def test_business_pref_and_untyped_roles(self):
+		from davsync.carddav import address_review, pull
+
+		for label, slot, native in (("BUSINESS,PREF", "work", "Office"), ("PREF,HOME", "home", "Personal"),
+				("PREF", "other", "Other"), ("", "other", "Other"), ("HOME,WORK", None, "Other"),
+				("PRIVATE-OFFICE", None, "Other")):
+			self.assertEqual(address_review.slot(label), slot)
+			self.assertEqual(pull.address_type(label), native)

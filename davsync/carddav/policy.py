@@ -27,8 +27,9 @@ def pending(account, **filters):
 
 
 def held(account, contact, linked=True):
+	scope = {"account": account} if account else {}
 	# A candidate must not be independently exported before its identity is settled.
-	if pending(account, contact_name=contact):
+	if frappe.db.exists(REVIEW, dict(**scope, status="Pending", contact_name=contact)):
 		return True
 	if linked:
 		return False
@@ -36,7 +37,7 @@ def held(account, contact, linked=True):
 		contact in json.loads(data)["candidates"]
 		for data in frappe.get_all(
 			REVIEW,
-			filters=dict(account=account, status="Pending", reason="Possible duplicate"),
+			filters=dict(**scope, status="Pending", reason="Possible duplicate"),
 			pluck="changes",
 		)
 	)
@@ -142,6 +143,10 @@ def snapshot(doc):
 	)
 
 
+def review_details(changes):
+	return json.dumps(changes, ensure_ascii=False, indent=2, default=str).replace("<", "\\u003c")
+
+
 def queue(account, href, uid, reason, changes, doc=None, card=None, etag=None):
 	# Account operation lock serialises pulls, pushes and decisions for this address book.
 	if doc and reason in ("Conflict", "Update") and (doc.archived or doc.exclude_from_address_book):
@@ -159,7 +164,7 @@ def queue(account, href, uid, reason, changes, doc=None, card=None, etag=None):
 		contact_name=doc.name if doc else "",
 		snapshot=snapshot(doc),
 		remote_hash=digest(card.raw) if card else "",
-		changes=json.dumps(changes, ensure_ascii=False, indent=2, default=str).replace("<", "\\u003c"),
+		changes=review_details(changes),
 	)
 	if existing and all((row.get(k) or "") == v for k, v in data.items()):
 		return
@@ -397,15 +402,8 @@ def complete_address(addr):
 	return all(fields.get(key) for key in ("address_line1", "city", "country"))
 
 
-def missing(account, href, names):
-	for name in names:
-		doc = frappe.get_doc("Contact", name)
-		queue(account, href, doc.carddav_uid, "Remote deletion", {"frappe": local_values(doc)}, doc)
-	if not names:
-		key = pending(account, resource=href, reason=["in", ["Possible duplicate", "Inactive contact"]])
-		if key:
-			frappe.db.set_value(REVIEW, key, "status", "Withdrawn")
-	return 0
+def missing(account, doc):
+	queue(account, doc.carddav_href, doc.carddav_uid, "Remote deletion", {"frappe": local_values(doc)}, doc)
 
 
 def difference(doc, card):
@@ -456,6 +454,8 @@ def decide(change: str, action: str, revision: str, address_choices: str | None 
 		frappe.throw(_("Check the account and its sync policy."))
 	if row.status != "Pending" or str(row.modified) != revision:
 		frappe.throw(_("The review has changed. Reload before deciding."))
+	if write_intent.has_unresolved(account):
+		frappe.throw(_("Reconcile the outstanding contact write before deciding this review."))
 	client = pull.CardDAVClient(account)
 	doc = None
 	if row.contact_name:
@@ -463,9 +463,12 @@ def decide(change: str, action: str, revision: str, address_choices: str | None 
 		doc.check_permission("write")
 		if doc.carddav_account != account or doc.carddav_uid != row.remote_uid:
 			frappe.throw(_("The contact link has changed. Run sync again."))
+		if (row.reason == "Remote deletion"
+				and client.member_key(row.resource) != client.member_key(doc.carddav_href)):
+			frappe.throw(_("The contact link has changed. Run sync again."))
 		if row.snapshot != snapshot(doc):
 			if row.reason == "Remote deletion":
-				missing(account, row.resource, [doc.name])
+				missing(account, doc)
 			else:
 				text, etag = client.read_card(row.resource)
 				card = vcard.parse(text)
@@ -480,20 +483,20 @@ def decide(change: str, action: str, revision: str, address_choices: str | None 
 		if row.reason == "Remote deletion":
 			if action not in ("Keep locally", "Archive"):
 				frappe.throw(_("Invalid deletion decision."))
-			listed, _deleted, _token, full = client.list_all()
-			if not full or any(href == row.resource for href, _etag in listed):
+			path = client.member_key(row.resource)
+			known, reviews = pull.local_inventory(account, client.member_key, True)
+			if (not doc or path not in known or known[path].name != doc.name
+					or path not in reviews or reviews[path].name != row.name):
+				frappe.throw(_("The contact link has changed. Run sync again."))
+			book = push.verified_inventory(client)
+			pull.check_identities(((key, entry[3]) for key, entry in book.items()), known, reviews,
+				(known.keys() | reviews.keys()) - book.keys())
+			if path in book or any(card.uid == row.remote_uid for _, _, _, card in book.values()):
 				frappe.throw(_("Cannot confirm deletion. Run sync again."))
-			# A move to a different resource is not a deletion.
-			cards = client.multiget([href for href, _tag in listed])
-			if {h for h, _, _raw in cards} != {h for h, _tag in listed}:
-				frappe.throw(_("Incomplete address book. Retry after sync."))
-			for _href, _etag, raw in cards:
-				if vcard.parse(raw).uid == row.remote_uid:
-					frappe.throw(_("This contact moved remotely. Run sync again."))
 			if action == "Archive":
 				push.store(doc, dict(archived=1, carddav_etag=None, carddav_synced_at=now_datetime()))
 			else:
-				push.store(doc, {**dict.fromkeys(push.UNLINK_FIELDS), "exclude_from_address_book": 1})
+				push.store(doc, {"exclude_from_address_book": 1, "carddav_etag": None})
 		else:
 			text, etag = client.read_card(row.resource)
 			card = vcard.plain_card(vcard.parse(text))
@@ -502,7 +505,6 @@ def decide(change: str, action: str, revision: str, address_choices: str | None 
 				frappe.throw(_("Remote contact changed. Run sync again and reload this review."))
 			if row.reason == "Inactive contact":
 				if action == "Keep inactive":
-					push.store(doc, dict.fromkeys(push.UNLINK_FIELDS))
 					status = "Ignored"
 				elif action == "Restore and review":
 					push.store(doc, dict(archived=0, exclude_from_address_book=0))

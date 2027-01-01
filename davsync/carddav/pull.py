@@ -10,7 +10,7 @@ from frappe.utils.password import get_decrypted_password
 
 from davsync.carddav import address_usage, policy, vcard
 from davsync.carddav.adapter import get_adapter
-from davsync.carddav.client import CardDAVClient
+from davsync.carddav.client import CardDAVClient, CardDAVError, checked_downloads, index_listing
 from davsync.carddav.names import normalize_person, person_key
 from davsync.phone import normalize_phone
 from davsync.settings import default_country, phone_region, sync_due
@@ -77,57 +77,131 @@ def run_cache():
 	return frappe.flags.carddav_cache if frappe.flags.carddav_cache is not None else {}
 
 
+def local_inventory(account, key, managed):
+	"""Keep original links and review IDs. Never collapse two local owners of a path."""
+	known, reviews = {}, {}
+	for row in frappe.get_all(
+		"Contact", filters={"carddav_account": account, "carddav_href": ("is", "set")},
+		fields=["name", "carddav_href", "carddav_uid", "carddav_etag", "archived", "exclude_from_address_book"],
+	):
+		path = key(row.carddav_href)
+		if path in known:
+			raise CardDAVError("Ambiguous stored contact path")
+		known[path] = row
+	if managed:
+		for row in frappe.get_all(
+			policy.REVIEW, filters=dict(account=account, status="Pending"),
+			fields=["name", "resource", "remote_uid", "reason", "contact_name", "modified", "snapshot"],
+		):
+			path = key(row.resource)
+			contact = known.get(path)
+			if (path in reviews or (contact and contact.carddav_uid != row.remote_uid)
+					or (contact.name if contact else "") != (row.contact_name or "")):
+				raise CardDAVError("Ambiguous stored review path")
+			reviews[path] = row
+		uids = {row.carddav_uid for row in known.values()} | {row.remote_uid for row in reviews.values()}
+		if len(uids) != len(known.keys() | reviews.keys()) or not all(uids):
+			raise CardDAVError("Ambiguous stored contact UID")
+	return known, reviews
+
+
+def check_identities(cards, known, reviews, absent):
+	"""Check all downloaded identities before applying any updates or absences."""
+	locations = {row.carddav_uid: path for path, row in known.items()}
+	locations.update({row.remote_uid: path for path, row in reviews.items()})
+	seen = set()
+	for path, card in cards:
+		previous = locations.get(card.uid)
+		if card.kind == "group" and (previous or path in known or path in reviews):
+			raise CardDAVError("Group conflicts with a stored contact identity")
+		if (card.uid in seen or (path in known and known[path].carddav_uid != card.uid)
+				or (path in reviews and reviews[path].remote_uid != card.uid)
+				or (previous and previous != path and previous not in absent)):
+			raise CardDAVError("Ambiguous remote contact identity")
+		seen.add(card.uid)
+
+
+def reviewed_moves(client, account, known, reviews, listed, absent, cards):
+	"""Confirm later relocations once per batch, without replacing the delta checkpoint."""
+	from davsync.carddav import push, write_intent
+
+	deletions = {row.remote_uid: path for path, row in reviews.items() if row.reason == "Remote deletion"}
+	moves = {
+		deletions[card.uid] for path, card in cards.items()
+		if card.uid in deletions and path != deletions[card.uid]
+	}
+	if not moves:
+		return set()
+	if write_intent.has_unresolved(account):
+		raise CardDAVError("Unresolved contact write")
+	book = push.verified_inventory(client)
+	if ((moves | absent) & book.keys()
+			or any(path not in book or book[path][1] != tag for path, (_, tag) in listed.items())
+			or any(book[path][3].raw != card.raw for path, card in cards.items())):
+		raise CardDAVError("Inconsistent relocation evidence")
+	check_identities(((path, item[3]) for path, item in book.items()), known, reviews, moves | absent)
+	for path in sorted(moves):
+		previous = reviews[path]
+		if path not in known:
+			raise CardDAVError("Missing reviewed contact")
+		row = frappe.get_doc(policy.REVIEW, previous.name, for_update=True)
+		doc = frappe.get_doc("Contact", known[path].name, for_update=True)
+		if (row.account != account or row.status != "Pending" or row.reason != "Remote deletion"
+				or row.modified != previous.modified or row.snapshot != previous.snapshot
+				or row.remote_uid != previous.remote_uid or row.contact_name != doc.name
+				or row.resource != previous.resource or row.etag or row.remote_hash
+				or doc.carddav_href != known[path].carddav_href or doc.carddav_etag != known[path].carddav_etag
+				or doc.carddav_account != account or doc.carddav_uid != row.remote_uid
+				or row.decision or row.reviewer or policy.snapshot(doc) != row.snapshot
+				or row.changes != policy.review_details({"frappe": policy.local_values(doc)})):
+			raise CardDAVError("Deletion review changed during reconciliation")
+	return moves
+
+
 def pull(account: str, initial: bool = False) -> dict:
 	client = CardDAVClient(account)
 	old_token = frappe.db.get_value("CardDAV Account", account, "sync_token")
 	changed, deleted, new_token, full = client.sync(None if initial else old_token or None)
-	known = {
-		row.carddav_href: row
-		for row in frappe.get_all(
-			"Contact",
-			filters={"carddav_account": account, "carddav_href": ("is", "set")},
-			fields=["carddav_href", "carddav_etag", "archived"],
-		)
-	}
-	counts = dict.fromkeys(COUNTS, 0)
-	etags = dict(changed)
-	gone = set(deleted)
-
-	def present(href):
-		return href in etags or not (full or href in gone)
-
-	reviews = {}
+	key = client.member_key
+	listed, gone = index_listing(key, changed, deleted)
 	managed = policy.enabled(account)
-	if managed:
-		reviews = {
-			row.resource: row.reason
-			for row in frappe.get_all(
-				policy.REVIEW, filters=dict(account=account, status="Pending"), fields=["resource", "reason"]
-			)
-		}
-		if full:
-			gone.update(
-				h
-				for h, reason in reviews.items()
-				if reason in ("Possible duplicate", "Inactive contact") and h not in etags
-			)
-	todo = [
-		href
-		for href, etag in changed
-		if not etag or href in reviews or known.get(href, {}).get("carddav_etag") != etag
-	]
+	known, reviews = local_inventory(account, key, managed)
+	counts = dict.fromkeys(COUNTS, 0)
+	confirmed = set()
+
+	def present(old, incoming):
+		path = key(old)
+		return path != key(incoming) and (path in listed or not (full or path in gone or path in confirmed))
+
+	if full:
+		gone.update(path for path, row in reviews.items()
+			if row.reason in ("Possible duplicate", "Inactive contact") and path not in listed)
+	todo = {
+		path: item for path, item in listed.items()
+		if path in reviews or path not in known or known[path].carddav_etag != item[1]
+	}
 	counts["skipped"] += len(changed) - len(todo)
 	notes = []
 	with pull_flags(initial):
-		cards = client.multiget(todo) if todo else []
-		if managed and set(todo) != {h for h, _tag, _text in cards}:
+		paths = [href for href, _ in todo.values()]
+		downloads = client.multiget(paths) if paths else []
+		try:
+			cards = checked_downloads(key, todo, downloads)
+			if managed:
+				from davsync.carddav import push
+
+				absent = (known.keys() | reviews.keys()) - listed.keys() if full else gone
+				identities = {key(h): push.verified_card(text, allow_group=True) for h, _, text in cards}
+				confirmed = reviewed_moves(client, account, known, reviews, listed, absent, identities)
+				check_identities(identities.items(), known, reviews, absent | confirmed)
+		except CardDAVError:
 			counts["failed"] += 1
 			notes.append(frappe._("Incomplete address book response. Retrying this batch."))
 			cards = []
 		for href, etag, text in cards:
-			counts[pull_one(account, href, etag or etags.get(href), text, initial, present)] += 1
-		if full and not initial:
-			missing = {href for href, row in known.items() if href not in etags and not row.archived}
+			counts[pull_one(account, href, etag, text, initial, present)] += 1
+		if full and (managed or not initial) and not counts["failed"]:
+			missing = {path for path, row in known.items() if path not in listed and not row.archived}
 			if is_mass_archive(len(missing), sum(1 for row in known.values() if not row.archived)):
 				notes.append(
 					frappe._("Full listing would archive {0} contacts — skipped.").format(len(missing))
@@ -135,10 +209,9 @@ def pull(account: str, initial: bool = False) -> dict:
 			else:
 				gone |= missing
 		# A failed download may be the new location of a supposedly deleted contact.
-		if managed and counts["failed"]:
-			gone.clear()
-		for href in gone:
-			counts["archived"] += archive_href(account, href)
+		if not counts["failed"] and not notes:
+			for path in gone:
+				counts["archived"] += archive_href(account, path, known.get(path), reviews.get(path), key, managed)
 	if counts["failed"]:
 		notes.append(failure_note(counts["failed"]))
 	values = {"last_error": " ".join(notes)}
@@ -193,7 +266,8 @@ def _run_pull(account, initial=False):
 	if initial:
 		summary += " " + frappe._("Check the possible duplicates report.")
 	frappe.db.set_value("CardDAV Account", account, "last_result", summary)
-	return True
+	# An incomplete pull also holds the scheduled outbound scan for this account.
+	return not frappe.db.get_value("CardDAV Account", account, "last_error")
 
 
 def record_error(account, exc):
@@ -277,17 +351,15 @@ def apply_card(account, href, etag, card, initial, present=None, *, separate=Fal
 		return name, "skipped"
 	if managed and name:
 		return policy.incoming(account, name, href, etag, card)
-	if name and frappe.db.get_value("Contact", name, "exclude_from_address_book"):
-		if push.can_push(account):
-			push.push_contact(account, name)
+	if name and frappe.db.exists("Contact", {"name": name, "exclude_from_address_book": 1}):
+		return name, "skipped"
+	if name and frappe.db.get_value("Contact", name, "archived"):
 		return name, "skipped"
 	if name and has_pending_push(name) and push.can_push(account):
 		push.push_contact(account, name)
 		return name, "pushed"
 	if name:
 		doc = frappe.get_doc("Contact", name)
-		if doc.archived and not doc.carddav_etag:
-			doc.archived = 0
 		authoritative = True
 		fill_contact(doc, card, adapter.contact_link(card), authoritative)
 		outcome = "updated"
@@ -334,7 +406,7 @@ def mark_synced(contact):
 
 def is_duplicate(name, href, present):
 	row = frappe.db.get_value("Contact", name, ["carddav_href", "carddav_etag"], as_dict=True)
-	return bool(row.carddav_href != href and row.carddav_etag and present(row.carddav_href))
+	return bool(row.carddav_href and row.carddav_etag and present(row.carddav_href, href))
 
 
 def has_pending_push(contact):
@@ -609,8 +681,9 @@ def location_key(fields):
 
 
 def address_type(label):
-	types = set(label.lower().split(",")) - {"pref", ""}
-	return ADDRESS_TYPES.get(types.pop(), "Other") if len(types) == 1 else "Other"
+	from davsync.carddav.address_review import slot
+
+	return ADDRESS_TYPES.get(slot(label), "Other")
 
 
 def insert_address(doctype, name, title, fields, label):
@@ -633,8 +706,9 @@ def sync_addresses(doctype, name, title, addresses, authoritative):
 	existing = frappe.get_all(
 		"Address",
 		filters={"name": ("in", linked or [""]), "disabled": 0},
-		fields=["name", "address_line1", "city", "pincode", *UPDATED_ADDRESS_FIELDS],
+		fields=["name", "address_type", "address_line1", "city", "pincode", *UPDATED_ADDRESS_FIELDS],
 	)
+	existing = [row for row in existing if row.address_type not in ("Billing", "Shipping")]
 	# A new/adopted card may carry several distinct flats at the same building.
 	key_for = address_key if authoritative else location_key
 	keys = {key_for(row): row for row in existing}
@@ -744,13 +818,24 @@ def set_photo(doc, card, authoritative):
 		doc.db_set("image", url)
 
 
-def archive_href(account: str, href: str) -> int:
-	names = frappe.get_all(
-		"Contact", filters={"carddav_account": account, "carddav_href": href, "archived": 0}, pluck="name"
-	)
-	if policy.enabled(account):
-		return policy.missing(account, href, names)
-	for name in names:
-		frappe.db.set_value("Contact", name, {"archived": 1, "carddav_etag": None})
-		mark_synced(name)
-	return len(names)
+def archive_href(account, path, linked, review, key, managed):
+	# A UID may already have moved during this batch. Match by the locked
+	# Contact ID and validated path, not the database's href collation.
+	if linked:
+		doc = frappe.get_doc("Contact", linked.name, for_update=True)
+		if doc.carddav_account != account or doc.carddav_uid != linked.carddav_uid:
+			raise CardDAVError("Contact link changed during sync")
+		if key(doc.carddav_href) != path:
+			return 0
+		if not doc.archived and not doc.exclude_from_address_book:
+			if managed:
+				policy.missing(account, doc)
+				return 0
+			frappe.db.set_value("Contact", doc.name, {"archived": 1, "carddav_etag": None})
+			mark_synced(doc.name)
+			return 1
+	if review and review.reason in ("Possible duplicate", "Inactive contact"):
+		current = frappe.get_doc(policy.REVIEW, review.name, for_update=True)
+		if current.status == "Pending" and key(current.resource) == path:
+			frappe.db.set_value(policy.REVIEW, review.name, "status", "Withdrawn")
+	return 0

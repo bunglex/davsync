@@ -18,11 +18,13 @@ class TestAutomaticPush(ContactSyncCase):
 		self.addCleanup(patcher.stop)
 
 	def queued_job(self, enqueue):
+		enqueue.assert_not_called()
+		push.flush_changes()
 		self.assertEqual(enqueue.call_count, 1)
 		self.assertEqual(enqueue.call_args.args[0], f"{push.JOB}.run_push")
 		self.assertEqual(enqueue.call_args.kwargs["queue"], "short")
 		self.assertEqual(enqueue.call_args.kwargs["deduplicate"], True)
-		self.assertEqual(enqueue.call_args.kwargs["enqueue_after_commit"], True)
+		self.assertFalse(enqueue.call_args.kwargs.get("enqueue_after_commit"))
 		contact = enqueue.call_args.kwargs["contact"]
 		self.assertEqual(enqueue.call_args.kwargs["job_id"], push.push_job(contact))
 		return contact
@@ -85,30 +87,14 @@ class TestAutomaticPush(ContactSyncCase):
 		self.assertTrue(doc.carddav_synced_at)
 		self.assertFalse(write_intent.has_unresolved(self.account))
 
-	def test_automatic_creation_reconciles_and_does_not_duplicate(self):
+	def test_automatic_creation_is_not_authorised(self):
 		with patch.object(frappe, "enqueue") as enqueue:
 			doc = make_contact("Automatic", "Creation", owner=self.owner)
-			self.assertEqual(self.queued_job(enqueue), doc.name)
+			enqueue.assert_not_called()
 		frappe.db.set_value("Contact", doc.name, "owner", self.owner)
-
-		with patch.object(push, "log_failure") as log_failure:
-			push.run_push(doc.name)
-			log_failure.assert_not_called()
-		created_href = doc.reload().carddav_href
-		first_etag = doc.carddav_etag
-		self.assertTrue(created_href)
-		self.assertEqual(len(FakeServer.cards), 1)
-		self.assertEqual(FakeServer.calls, [("put", created_href, None)])
-		self.assertEqual(vcard.parse(FakeServer.cards[created_href][1]).uid, doc.carddav_uid)
-		self.assertEqual(doc.carddav_etag, FakeServer.cards[created_href][0])
-		self.assertTrue(push.same_card(doc.carddav_raw, FakeServer.cards[created_href][1]))
-		self.assertTrue(doc.carddav_synced_at)
-
 		push.run_push(doc.name)
-
-		self.assertEqual(len(FakeServer.cards), 1)
-		self.assertEqual(FakeServer.calls, [("put", created_href, None)])
-		self.assertEqual(doc.reload().carddav_etag, first_etag)
+		self.assertFalse(FakeServer.calls)
+		self.assertFalse(doc.reload().carddav_href)
 		self.assertFalse(write_intent.has_unresolved(self.account))
 
 	def test_queued_worker_holds_conflict_for_review(self):

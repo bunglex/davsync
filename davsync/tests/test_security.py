@@ -76,7 +76,7 @@ class TestForgedFields(ContactSyncCase):
 		doc.save()
 		real = CardDAVClient.__new__(CardDAVClient)
 		real.address_book_url = BOOK
-		with self.assertRaises(UnsafeURL):
+		with self.assertRaisesRegex(CardDAVError, "unavailable"):
 			push.delete_card(real, self.account, doc.carddav_href, doc.carddav_etag)
 
 	def test_delete_conflict_keeps_the_card_and_does_not_retry(self):
@@ -85,31 +85,21 @@ class TestForgedFields(ContactSyncCase):
 		doc = self.contact_at(href)
 		FakeServer.cards[href] = ('"remote-new"', FakeServer.cards[href][1])
 
-		def delete(server, target, etag):
-			FakeServer.calls.append(("delete", target, etag))
-			raise client_module.PreconditionFailed("412")
-
+		accepted = doc.carddav_etag
 		doc.archived = 1
 		doc.save()
-		with patch.object(FakeServer, "delete", delete), patch.object(frappe.db, "commit"):
-			self.assertEqual(push.push_contact(self.account, doc.name), "conflict")
-		self.assertEqual(
-			[c for c in FakeServer.calls if c[0] == "delete"], [("delete", href, doc.carddav_etag)]
-		)
+		self.assertEqual(push.push_contact(self.account, doc.name), "skipped")
+		self.assertFalse(FakeServer.calls)
 		self.assertIn(href, FakeServer.cards)
-		self.assertEqual(frappe.db.get_value("Contact", doc.name, "carddav_etag"), '"remote-new"')
+		self.assertEqual(doc.reload().carddav_etag, accepted)
 
-	def test_mass_delete_switches_push_off(self):
-		key = frappe.cache.make_key(f"carddav-deletes:{self.account}")
-		frappe.cache.delete(key)
-		self.addCleanup(frappe.cache.delete, key)
-		client = FakeServer(self.account)
-		for i in range(push.MASS_DELETE_COUNT):
-			push.delete_card(client, self.account, f"{BOOK_PATH}{i}.vcf", '"e"')
-		with self.assertRaises(push.MassDeleteBlocked):
-			push.delete_card(client, self.account, f"{BOOK_PATH}last.vcf", '"e"')
-		self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "push_enabled"), 0)
-		self.assertEqual(len([c for c in FakeServer.calls if c[0] == "delete"]), push.MASS_DELETE_COUNT)
+	def test_obsolete_delete_jobs_never_consume_an_attempt(self):
+		# The independent limiter itself requires committed accounts. See test_contact_lifecycle.
+		with patch.object(push, "allow_delete") as reserve:
+			for i in range(push.MASS_DELETE_COUNT + 1):
+				self.assertEqual(push.run_delete("old", self.account, f"{BOOK_PATH}{i}.vcf", '"e"'), "blocked")
+			reserve.assert_not_called()
+		self.assertFalse(FakeServer.calls)
 
 	def test_remote_text_never_carries_markup(self):
 		for payload in ('"<img src=x onerror=alert(1)>"', "<img src=x onerror=alert(1) x="):

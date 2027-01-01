@@ -68,6 +68,31 @@ class FakeServer(CardDAVClient):
 		]
 		return changed, [], "token-next", True
 
+	@classmethod
+	def http_listing(cls, *, complete=True, calendar=False, partial=False):
+		def listing(client):
+			return client.propfind_listing(complete=complete, calendar=calendar, partial=partial)
+
+		return patch.object(cls, "list_all", listing)
+
+	def propfind_listing(self, *, complete=True, calendar=False, partial=False):
+		"""Exercise the real depth-one parser over the current synthetic book."""
+		from davsync.tests.test_carddav_client import book, entry, multistatus
+
+		if calendar:
+			kind = '<d:collection/><c:calendar xmlns:c="urn:ietf:params:xml:ns:caldav"/>'
+			responses = [entry(BOOK_PATH, f"<d:resourcetype>{kind}</d:resourcetype><d:sync-token>wrong</d:sync-token>")]
+		else:
+			responses = [book("contacts", "Contacts")] if complete else []
+		for path, (etag, _) in self.cards.items():
+			responses.append(entry(path, f"<d:getetag>{etag}</d:getetag>"))
+		response = multistatus(*responses)
+		if partial:
+			response.status_code = 206
+			response.headers["Content-Range"] = f"bytes 0-{len(response.content) - 1}/*"
+		with patch.object(self, "request", return_value=response):
+			return super().list_all()
+
 	def reconcile_card(self, href):
 		text, etag = self.read_card(href)
 		if not vcard.parse(text).uid:
@@ -149,6 +174,44 @@ class ContactSyncCase(IntegrationTestCase):
 
 
 class TestPull(ContactSyncCase):
+	def test_partial_multistatus_precedes_any_absence_decision(self):
+		from davsync.tests.test_carddav_client import entry, multistatus
+
+		href = self.card("Original", "Person")
+		self.pull()
+		doc = self.contact_at(href)
+		frappe.db.set_value("CardDAV Account", self.account, "sync_token", "prior")
+		client = CardDAVClient(self.account)
+		root = entry(BOOK_PATH, "<d:resourcetype><d:collection/></d:resourcetype>")
+		for initial in (False, True):
+			reply = multistatus(root, entry(href, "", "403 Denied"), token="advanced") if initial else (
+				multistatus(entry(href, "", "403 Denied"), token="advanced"))
+			with (
+				self.subTest(initial=initial),
+				patch.object(pull, "CardDAVClient", return_value=client),
+				patch.object(client, "request", return_value=reply),
+				patch.object(pull, "archive_href") as archive,
+			):
+				self.assertRaises(CardDAVError, self.pull, initial)
+				archive.assert_not_called()
+				self.assertFalse(doc.reload().archived)
+				self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "sync_token"), "prior")
+
+	def test_partial_download_never_archives_or_advances(self):
+		original = self.card("Old", "Person")
+		self.pull()
+		doc = self.contact_at(original)
+		del FakeServer.cards[original]
+		path = self.card("New", "Person")
+		FakeServer.full = True
+		frappe.db.set_value("CardDAV Account", self.account, "sync_token", "prior")
+		card = (path, *FakeServer.cards[path])
+		for batch in ([], [card, card], [(path, '"changed"', card[2])], [(path, "", card[2])]):
+			with self.subTest(size=len(batch)), patch.object(FakeServer, "multiget", return_value=batch):
+				self.assertTrue(self.pull()["failed"])
+				self.assertFalse(doc.reload().archived)
+				self.assertEqual(frappe.db.get_value("CardDAV Account", self.account, "sync_token"), "prior")
+
 	def test_new_card_creates_contact_owned_by_account_owner(self):
 		email = f"erika-{tag()}@example.test"
 		href = self.card(
@@ -230,15 +293,12 @@ class TestPush(ContactSyncCase):
 		with patch.object(frappe.db, "commit"):
 			return push.push_contact(self.account, contact)
 
-	def test_own_contact_is_created_on_server(self):
+	def test_first_export_needs_review(self):
 		doc = make_contact("Neu", "Kontakt", emails=[f"neu-{tag()}@example.test"])
 		frappe.db.set_value("Contact", doc.name, "owner", self.owner)
-		self.assertEqual(self.push(doc.name), "created")
-		doc.reload()
-		self.assertTrue(doc.carddav_href.startswith(BOOK_PATH))
-		remote = self.remote(doc.carddav_href)
-		self.assertEqual((remote.given, remote.family), ("Neu", "Kontakt"))
-		self.assertEqual(self.push(doc.name), "unchanged")
+		self.assertEqual(self.push(doc.name), "skipped")
+		self.assertFalse(doc.reload().carddav_href)
+		self.assertFalse(FakeServer.calls)
 
 	def test_contact_of_other_user_is_not_pushed(self):
 		doc = make_contact("Fremd", "Kontakt")
@@ -265,33 +325,36 @@ class TestPush(ContactSyncCase):
 		remote = self.remote(href)
 		self.assertEqual((remote.given, remote.note), ("Lokal", "remote note"))
 
-	def test_archived_contact_is_deleted_on_server(self):
-		href = self.card("Weg", "Damit")
+	def test_retirement_preserves_identity(self):
+		href = self.card("Local", "Only")
 		self.pull()
 		doc = self.contact_at(href)
-		doc.archived = 1
-		doc.save()
-		self.assertEqual(self.push(doc.name), "deleted")
-		self.assertNotIn(href, FakeServer.cards)
+		for field in ("archived", "exclude_from_address_book"):
+			doc.set(field, 1)
+			doc.save()
+			self.assertEqual(self.push(doc.name), "skipped")
+			self.assertEqual(doc.reload().carddav_href, href)
+			self.assertEqual(FakeServer.cards[href][0], doc.carddav_etag)
+			self.assertTrue(push.same_card(FakeServer.cards[href][1], doc.carddav_raw))
+			doc.set(field, 0)
+			doc.save()
+			self.assertEqual(self.push(doc.name), "unchanged")
+		self.assertFalse(FakeServer.calls)
 
-	def test_trash_enqueues_delete(self):
+	def test_trash_and_previously_queued_delete(self):
 		href = self.card("Trash", "Me")
 		self.pull()
 		doc = self.contact_at(href)
-		with patch.object(frappe, "enqueue") as enqueue:
+		with self.assertRaises(frappe.ValidationError):
 			frappe.delete_doc("Contact", doc.name)
-		calls = [
-			c for c in enqueue.call_args_list if c.args and c.args[0] == "davsync.carddav.push.run_delete"
-		]
-		self.assertEqual(calls[0].kwargs["href"], href)
+		self.assertEqual(push.run_delete(doc.name, self.account, href, doc.carddav_etag), "blocked")
+		self.assertFalse(FakeServer.calls)
 
-	def test_adapter_shares_contacts_and_names_organization(self):
+	def test_adapter_visibility_does_not_authorise_first_export(self):
 		use_hooks(self, davsync_contact_adapter=["davsync.tests.test_contacts.SharedByCompany"])
 		doc = make_contact("Geteilt", "Kontakt", company_name="Beispiel AG")
-		self.assertEqual(self.push(doc.name), "created")
-		self.assertEqual(
-			self.remote(frappe.db.get_value("Contact", doc.name, "carddav_href")).org, "Beispiel AG (shared)"
-		)
+		self.assertEqual(self.push(doc.name), "skipped")
+		self.assertEqual(push.organization_name(doc), "Beispiel AG (shared)")
 		other = make_contact("Auch", "Geteilt", company_name="Beispiel AG")
 		hidden = make_contact("Nicht", "Geteilt")
 		old = frappe.utils.add_to_date(frappe.utils.now_datetime(), hours=-1)
@@ -299,7 +362,7 @@ class TestPush(ContactSyncCase):
 			frappe.db.set_value("Contact", name, "modified", old, update_modified=False)
 		frappe.db.set_value("CardDAV Account", self.account, {"sync_token": "t", "last_error": ""})
 		pending = push.pending_contacts(self.account, self.owner)
-		self.assertIn(other.name, pending)
+		self.assertNotIn(other.name, pending)
 		self.assertNotIn(hidden.name, pending)
 
 	def test_adapter_keeps_emails(self):

@@ -60,11 +60,12 @@ def expect_street(doc, rows, text, expectation):
 		row.name
 		for row in rows
 		if not row.disabled
+		and row.address_type not in ("Billing", "Shipping")
 		and address_review.slot(row.carddav_type or push.ADDRESS_LABELS.get(row.address_type)) == role
 	]
 	if len(targets) != 1:
 		raise Stop("Expected one current local address for this role.")
-	address_review.check_target(doc, {"decision": address_review.CORRECT, "target": targets[0]})
+	address_review.check_target(doc, {"decision": address_review.CORRECT, "target": targets[0], "slot": role})
 	prop = matches[0]
 	parts = vcard.split_unescaped(prop.value, ";")
 	if len(parts) < 3 or vcard.unescape(parts[2]) != before or before == after:
@@ -162,3 +163,50 @@ def push_one(account, contact, *, approve=None, street=None):
 			raise Stop("Unexpected update metadata. Inspect the outstanding intent. Do not retry.")
 	verify_committed(doc)
 	return "Updated. Remote read-back and committed metadata verified. No unresolved account writes."
+
+
+def first_export(account, contact, *, approve=None):
+	"""An operator reviews one unlinked card and one destination, never a batch."""
+	import uuid
+
+	if frappe.session.user != "Administrator" or getattr(frappe.local, "request", None) is not None:
+		raise Stop("Run from the administrator bench CLI only.")
+	with write_intent.account_operation(account), push.country_cache():
+		settings = frappe.get_doc(policy.ACCOUNT, account, for_update=True)
+		doc = frappe.get_doc("Contact", contact, for_update=True)
+		if (settings.name != account or doc.name != contact
+				or not push.can_push(account) or not push.pull_completed(account)
+				or not push.is_visible(doc, settings.owner_user) or doc.archived or doc.exclude_from_address_book
+				or any(doc.get(k) for k in push.UNLINK_FIELDS) or doc.carddav_synced_at
+				or policy.held(None, contact, linked=False) or write_intent.pending_update(contact)
+				or frappe.db.exists(write_intent.DOCTYPE, {"contact_name": contact})):
+			raise Stop("Check account, completed pull, visibility, identity, reviews and pending writes.")
+		rows = policy.address_versions(contact)
+		card = push.card_from_contact(doc)
+		push.check_outgoing_addresses(doc, card)
+		client = push.CardDAVClient(account)
+		inventory = {}
+		for key, (_href, tag, raw, parsed) in push.verified_inventory(client, account=account).items():
+			inventory[key] = (parsed.uid, tag, push.proposal_hash(raw))
+			if parsed.kind == "group":
+				continue
+			remote = vcard.plain_card(parsed)
+			if ((card.given.casefold(), card.family.casefold()) == (remote.given.casefold(), remote.family.casefold())
+					or {push.email_key(v) for v, _ in remote.emails} & {push.email_key(v) for v, _ in card.emails}
+					or {push.phone_key(v) for v, _ in remote.phones} & {push.phone_key(v) for v, _ in card.phones}):
+				raise Stop("Possible duplicate. Review the address book before exporting.")
+		# Bind all exported properties (including photo) without generating a new
+		# random UID on each preview. Allocate the real UID only after approval.
+		card.uid = "PREVIEW"
+		code = policy.digest(json.dumps([frappe.local.site, account, settings.modified, settings.owner_user,
+			settings.address_book_url, settings.server_url, settings.username, contact, doc.owner, doc.modified,
+			rows, policy.values(card), push.proposal_hash(vcard.render(card, "")), inventory], default=str, sort_keys=True))
+		if approve is None:
+			return f"Preview only. First export of {contact} to {account}. Approval code: {code}"
+		if approve != code:
+			raise Stop("Review the current Contact and destination again.")
+		card.uid = str(uuid.uuid4()).upper()
+		href = f"{push.book_path(settings.address_book_url)}{card.uid}.vcf"
+		push.create_card(client, account, doc, href, card, vcard.render(card, ""), inventory=inventory)
+	verify_committed(doc)
+	return "Created. Remote read-back and committed identity verified."

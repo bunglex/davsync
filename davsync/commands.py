@@ -14,9 +14,10 @@ import frappe
 	help="Require only this home/work/other street change.",
 )
 @click.option("--approve", metavar="CODE", help="Approve the exact proposal from a previous preview.")
+@click.option("--first-export", is_flag=True, help="Review first export to a push-enabled account.")
 @click.pass_context
-def push_one(ctx, account, contact, expect_street, approve):
-	"""Preview one existing contact update with account push off. Only --approve permits a PUT."""
+def push_one(ctx, account, contact, expect_street, approve, first_export):
+	"""Review one linked update with push off, or an explicit first export. Only --approve permits a PUT."""
 	from davsync.carddav import single
 
 	site = ctx.parent.params.get("site") if ctx.parent else None
@@ -27,6 +28,10 @@ def push_one(ctx, account, contact, expect_street, approve):
 	frappe.init(site=site)
 	try:
 		frappe.connect()
+		if first_export:
+			if expect_street:
+				raise single.Stop("Street corrections require an existing link.")
+			return click.echo(single.first_export(account[0], contact[0], approve=approve))
 		click.echo(single.push_one(account[0], contact[0], approve=approve, street=expect_street))
 	except single.Stop as exc:
 		raise click.ClickException(str(exc)) from None

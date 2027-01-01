@@ -73,8 +73,10 @@ def plan(doc, incoming):
 	before = group(base)
 	original_counts = Counter(location(item) for item in base)
 	after = group(policy.comparable_addresses(incoming))
-	active = [row for row in policy.address_versions(doc.name) if not row.disabled]
-	if doc.address and doc.address not in {row.name for row in active}:
+	linked = [row for row in policy.address_versions(doc.name) if not row.disabled]
+	active = [row for row in linked if row.address_type not in ("Billing", "Shipping")]
+	if (doc.address and doc.address not in {row.name for row in linked}
+			and not address_usage.commercial_preference(doc.address)):
 		frappe.throw(_("Reconcile the selected address and its Contact link in Frappe first."))
 	local = defaultdict(list)
 	for row in active:
@@ -186,7 +188,8 @@ def check_target(doc, item):
 	old.check_permission("write")
 	correcting = item["decision"] == CORRECT
 	link, protected = address_usage.inspect_links(old.name, "Contact", doc.name, moving=not correcting)
-	if not link or old.disabled:
+	if not link or old.disabled or old.address_type in ("Billing", "Shipping") or (
+			"slot" in item and slot(old.carddav_type or push.ADDRESS_LABELS.get(old.address_type)) != item["slot"]):
 		frappe.throw(_("The address links have changed. Reconcile them in Frappe first."))
 	# An imported, private WORK entry is an Office address. Other business records,
 	# preferred addresses and shared locations remain protected.
@@ -206,7 +209,7 @@ def apply(doc, review, items):
 	targets = {
 		item["key"]: check_target(doc, item) for item in items if item["decision"] in (CORRECT, MOVE, REMOVE)
 	}
-	first = not policy.active_addresses(doc.name)
+	first = not doc.address and not policy.active_addresses(doc.name)
 	added = []
 	history = []
 	for item in items:
@@ -272,3 +275,27 @@ def record_history(review, items, history):
 					**entry,
 				)
 			).insert(ignore_permissions=True)
+
+
+def record_local_move(doc, previous, target):
+	"""Retire an exact local association. No provider, incoming card or remote decision."""
+	from davsync.guard import CONTACT_FIELDS
+
+	doc.check_permission("write")
+	target.check_permission("write")
+	if (any(doc.get(k) for k in CONTACT_FIELDS) or frappe.db.exists(policy.ACCOUNT, {"enabled": 1})
+			or target.name == previous or target.disabled
+			or target.name not in address_usage.linked_addresses("Contact", doc.name, lock=True)):
+		frappe.throw(_("Review address changes and synchronisation first."))
+	old, link, _protected = check_target(doc, {"target": previous, "decision": MOVE,
+		"slot": slot(target.carddav_type or push.ADDRESS_LABELS.get(target.address_type))})
+	if old.address_type != target.address_type or old.address_type not in ("Personal", "Office", "Other"):
+		frappe.throw(_("Choose a replacement of the same type."))
+	# Reuse the indexed retirement fields. Leave the old Address, every child
+	# identity and all provider fields alone, even for the final resident.
+	frappe.get_doc(dict(
+		doctype=policy.REVIEW, reason="Local move", status="Resolved", decision=MOVE,
+		contact_name=doc.name, moved_contact=doc.name, previous_address=old.name,
+		previous_link=link, new_address=target.name, reviewer=frappe.session.user,
+		changes=json.dumps({"source": "Local", "previous_preference": doc.address == old.name}),
+	)).insert(ignore_permissions=True)
